@@ -23,6 +23,12 @@
     transform: translateY(4px) scale(0.98);
   }
 }
+.highlight-swatches {
+  display: grid;
+  grid-template-columns: repeat(5, auto);
+  gap: 7px 4px;
+  padding: 3px 0;
+}
 .swatch-btn {
   width: 22px;
   height: 22px;
@@ -354,6 +360,10 @@
 .ai-card.ai-welcome {
   border-color: var(--accent-soft);
 }
+.ai-card > .link.small {
+  margin-top: 8px;
+  padding-left: 0;
+}
 .ai-card-actions {
   display: flex;
   gap: 8px;
@@ -595,7 +605,8 @@
   color: var(--text-3);
 }
 .ai-meta select {
-  max-width: 130px;
+  max-width: 185px;
+  min-width: 0;
   font: inherit;
   font-size: 11.5px;
   color: var(--text-2);
@@ -648,6 +659,10 @@
 .app[data-night] .canvasWrapper > svg {
   z-index: 2;
 }
+/* The unfinished pen stroke fills the whole page. Let the editor receive the next stroke through it. */
+.app[data-night] .canvasWrapper > svg.draw {
+  pointer-events: none;
+}
 /* The live text selection must also be visible over a full-page scan. */
 .app[data-night] .canvasWrapper > .selection {
   z-index: 3;
@@ -684,7 +699,7 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 32px;
+  min-height: 32px;
 }
 .pop-note {
   width: 100%;
@@ -847,6 +862,17 @@
 .settings-label small a {
   color: var(--text-2);
 }
+.settings-label:has(.settings-signature-preview) { overflow-wrap: anywhere; }
+.settings-signature-preview {
+  display: block;
+  width: 100px;
+  max-width: 100%;
+  height: 36px;
+  object-fit: contain;
+  padding: 4px;
+  border-radius: 4px;
+  background: white;
+}
 .settings-control {
   flex: none;
 }
@@ -885,6 +911,7 @@
 }
 .ai-head .ai-provider { height: 27px; font-size: 12px; }
 .settings-hint { color: var(--text-2); font-size: 12.5px; line-height: 1.5; margin: 9px 0; }
+.settings-hint a { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
 .router-settings label { font-size: 13.5px; }
 .router-settings .settings-label small { overflow-wrap: anywhere; }
 .router-settings .btn { height: 32px; padding: 0 12px; font-size: 12.5px; }
