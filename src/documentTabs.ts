@@ -1,5 +1,6 @@
 import { activeDocument, setActiveDocument } from "./session";
 import { getRecent } from "./recent";
+import { readSetting } from "./preferences";
 
 export type OpenSource =
   | { kind: "bytes"; name: string; data: Uint8Array; note?: string; password?: string }
@@ -58,6 +59,7 @@ export class DocumentTabs {
     this.revision++;
     const selected = this.entry(this.active);
     document.title = selected?.name ? selected.name + " — Folio" : "Folio";
+    window.folioDesktop?.setCanPrint?.(!!selected?.contentId);
     for (const fn of this.listeners) fn();
   }
   private entry(key: number) { return this.entries.find(tab => tab.key === key); }
@@ -178,7 +180,7 @@ export class DocumentTabs {
     this.select(this.entries[(index + direction + this.entries.length) % this.entries.length].key, true);
   }
   async start() {
-    const last = activeDocument();
+    const last = readSetting("folio:reopen-last") === "0" ? null : activeDocument();
     this.library();
     const initial = this.revision;
     const desktop = window.folioDesktop;

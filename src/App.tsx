@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   EventBus,
   LinkTarget,
@@ -12,6 +12,7 @@ import { AnnotationEditorParamsType, AnnotationEditorType } from "pdfjs-dist";
 import { loadPdf, copyPdfPages, thumbnailDataUrl, type PDFDocumentProxy } from "./pdf";
 import { contentKey, getRecent, MAX_RECENT_FILE_BYTES, onStoredDataCleared, removeRecent, saveRecent, updateLastPage } from "./recent";
 import { readPdfBlob, readPdfResponse } from "./pdfInput";
+import { draftChanged, type DraftPage, type PageDraft } from "./organize";
 import { FIT_SCALES, readView, writeView, type ReadingView } from "./session";
 import { readSetting, writeSetting } from "./preferences";
 import { DocumentTabBar } from "./DocumentTabBar";
@@ -21,6 +22,7 @@ import { SearchResults } from "./SearchResults";
 import { Icon, type IconName } from "./icons";
 import { Welcome } from "./Welcome";
 import { Sidebar, type SidebarTab } from "./Sidebar";
+import { AttachmentError, readAttachment, runsWhenOpened, type Attachment } from "./attachments";
 import { MarkupController, type Mark, type MarkupState } from "./markup";
 import { HighlightMenu, NoteBox, SelectionPopover, useTextSelection, type SelectionInfo } from "./Selection";
 import { NotesPanel } from "./NotesPanel";
@@ -35,8 +37,10 @@ import { IS_MAC, keys } from "./platform";
 import { AiPanel, forgetClearedChats, type AiContext } from "./AiPanel";
 import { ZoomMenu } from "./ZoomMenu";
 import { SearchBar, type FindResult } from "./SearchBar";
-import { AboutDialog, InfoDialog, OpenUrlDialog, PasswordDialog, ShortcutsDialog, parseWebUrl } from "./Dialogs";
+import { AboutDialog, InfoDialog, OpenUrlDialog, PasswordDialog, SaveProgramDialog, ShortcutsDialog, parseWebUrl } from "./Dialogs";
 import { SignatureDialog } from "./SignatureDialog";
+import { SignatureFields } from "./SignatureFields";
+import { SignatureSuggestion } from "./SignatureSuggestion";
 import { newImageDraft, type ImageDraft } from "./ImagePlacement";
 import { ContentEditor, type ContentEditorHandle, type NextSelection } from "./ContentEditor";
 import { VersionHistoryPanel } from "./VersionHistoryPanel";
@@ -45,14 +49,15 @@ import { SettingsDialog } from "./SettingsDialog";
 import { ChangelogDialog } from "./ChangelogDialog";
 import { PrintDialog } from "./PrintDialog";
 import type { Release } from "./releaseNotes";
-import { detectSignatureTargets, placeSignature, type SignatureTarget } from "./signatures";
+import { detectSignatureTargets, enableSignatureEditing, placeSignature, rememberSignature, uncoveredTargets, type SignatureImage, type SignatureTarget } from "./signatures";
 import { keepDrawingPointer } from "./drawing";
 import { useOcrSearchRefresh } from "./hooks/ocr";
 import { OcrSession, copyWithText, savedMessage } from "./lib/ocr";
 import { restoreForOpen } from "./lib/ocr/session/restore";
-import { finishTextOnClickAway } from "./textEditing";
-import { drawShapes, type Shape } from "./shapes";
-import { enableWheelPaging } from "./wheelPaging";
+import { enableTextEditing } from "./textEditing";
+import { drawShapes, type Fill, type Shape } from "./shapes";
+import { enableWheelPaging, scrollOrTurn } from "./wheelPaging";
+import { enableHandPan } from "./handPan";
 import { LinkHistory, type HistoryState } from "./linkHistory";
 
 type Tool = "select" | "highlight" | "ink" | "freetext";
@@ -77,6 +82,11 @@ const HIGHLIGHTS = [
   { name: "Blue", hex: "#6CB8FF" },
   { name: "Pink", hex: "#FF8FC7" },
   { name: "Red", hex: "#FF5A4E" },
+  { name: "Lemon", hex: "#FFF1AD" },
+  { name: "Mint", hex: "#B9F2D6" },
+  { name: "Sky", hex: "#BBDFFF" },
+  { name: "Rose", hex: "#FFCEE7" },
+  { name: "Peach", hex: "#FFBCB6" },
 ];
 
 const INKS = [
@@ -103,7 +113,7 @@ interface OpenDoc {
   size: number;
   pdf: PDFDocumentProxy;
   markupReady: Promise<void>;
-  /** Used only in memory when reopening an annotated snapshot for page reordering. */
+  /** Used only in memory when reopening an annotated snapshot for organizing pages. */
   password?: string;
   /** Original library entry while content edits are held in memory. */
   sourceId?: string;
@@ -111,10 +121,20 @@ interface OpenDoc {
   edits?: { original?: Blob; changes: PdfChange[] };
 }
 
-function changesForCopy(doc: OpenDoc, annotated: boolean, order?: number[]) {
+/** The open document's pages that reach a copy of `pages`, zero-based like pdf.js's pageIndex. */
+const keptIndexes = (pages: DraftPage[]) => new Set(pages.filter(p => !p.source).map(p => p.page - 1));
+
+function changesForCopy(doc: OpenDoc, annotated: boolean, pages?: DraftPage[]) {
   const changes = [...(doc.edits?.changes ?? [])];
   if (annotated && !changes.some(change => change.kind === "annotations")) changes.push({ kind: "annotations" });
-  if (order) changes.push({ kind: "pages", order });
+  if (pages) {
+    const order = pages.filter(p => !p.source).map(p => p.page);
+    const inserted = pages.filter(p => p.source).length;
+    const rotated = pages.filter(p => !p.source && p.rotation).map(p => p.page);
+    const kept = new Set(order);
+    const deleted = Array.from({ length: doc.pdf.numPages }, (_, i) => i + 1).filter(n => !kept.has(n));
+    changes.push({ kind: "pages", order, ...(inserted && { inserted }), ...(rotated.length && { rotated }), ...deleted.length && { deleted } });
+  }
   return changes;
 }
 
@@ -136,9 +156,6 @@ function saveBlob(blob: Blob, name: string) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
-
-// Shared so resetting to "no targets" is a no-op for React.
-const NO_SIGNATURE_TARGETS: SignatureTarget[] = [];
 
 export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs; tabKey: number; upgradeNotes: Release[] }) {
   const headerRef = useRef<HTMLElement>(null);
@@ -197,6 +214,8 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
   const [pageInput, setPageInput] = useState("1");
   const [numPages, setNumPages] = useState(0);
   const [scale, setScale] = useState(1);
+  const [reopenLast, setReopenLast] = useState(() => readSetting("folio:reopen-last") !== "0");
+  const [hideNavigation, setHideNavigation] = useState(() => readSetting("folio:hide-navigation") === "1");
   const [wheelPaging, setWheelPaging] = useState(() => readSetting("folio:wheel-paging") === "1");
   const wheelPagingRef = useRef(wheelPaging);
   wheelPagingRef.current = wheelPaging;
@@ -210,7 +229,9 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
   spreadRef.current = spread;
   const [night, setNight] = useState(() => readSetting("folio:night") === "1");
   const [tool, setTool] = useState<Tool>("select");
-  const [drawTool, setDrawTool] = useState<"Pen" | Shape>("Pen");
+  const [drawTool, setDrawTool] = useState<"Pen" | "Eraser" | Shape>("Pen");
+  const [shapeFill, setShapeFill] = useState<Fill>("none");
+  const canFill = tool === "ink" && (drawTool === "Rectangle" || drawTool === "Oval");
   const [colors, setColors] = useState<Partial<Record<Tool, string>>>({
     highlight: HIGHLIGHTS[0].hex,
     ink: INKS[0].hex,
@@ -223,15 +244,41 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
   const editRevision = useRef(0);
   const markDirty = useCallback(() => { editRevision.current++; setDirty(true); }, []);
   const [contentEditing, setContentEditing] = useState(false);
+  const contentEditingRef = useRef(false);
+  contentEditingRef.current = contentEditing;
   const contentRef = useRef<ContentEditorHandle>(null);
   const imageFile = useRef<HTMLInputElement>(null);
   const imageLoad = useRef(0);
   const [imageDraft, setImageDraft] = useState<ImageDraft | null>(null);
   const nextSelection = useRef<NextSelection | null>(null);
   const [editorDirty, setEditorDirty] = useState(false);
-  const [pageDraft, setPageDraft] = useState<{ order: number[]; copy?: Uint8Array } | null>(null);
-  const pageOrder = pageDraft?.order.some((n, i) => n !== i + 1) ? pageDraft.order : undefined;
-  const unsaved = !!doc?.sourceId || dirty || editorDirty || (!!pageOrder && !pageDraft?.copy);
+  const [pageDraft, setPageDraft] = useState<PageDraft | null>(null);
+  const insertedPdfs = useRef(new Set<PDFDocumentProxy>());
+  useEffect(() => {
+    const owned = insertedPdfs.current;
+    if (!owned.size) return;
+    const retained = new Set<PDFDocumentProxy>();
+    if (pageDraft) {
+      for (const pages of [pageDraft.pages, ...pageDraft.undo, ...pageDraft.redo]) {
+        for (const page of pages) if (page.source) retained.add(page.source.pdf);
+      }
+    }
+    for (const pdf of owned) {
+      if (retained.has(pdf)) continue;
+      owned.delete(pdf);
+      void pdf.loadingTask.destroy().catch(() => {});
+    }
+  }, [pageDraft]);
+  useEffect(() => {
+    const owned = insertedPdfs.current;
+    return () => {
+      for (const pdf of owned) void pdf.loadingTask.destroy().catch(() => {});
+      owned.clear();
+    };
+  }, []);
+  const organized = pageDraft && doc && draftChanged(pageDraft, doc.pdf.numPages) ? pageDraft.pages : undefined;
+  const keptOrganized = useMemo(() => organized && keptIndexes(organized), [organized]);
+  const unsaved = !!doc?.sourceId || dirty || editorDirty || (!!organized && !pageDraft?.copy);
   const [focus, setFocus] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [printCopy, setPrintCopy] = useState<{ pdf: PDFDocumentProxy; bytes: Uint8Array; page: number; name: string } | null>(null);
@@ -246,9 +293,16 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [updateVersion, setUpdateVersion] = useState<string | null>(null);
-  const [signing, setSigning] = useState(false);
-  const [signatureTargets, setSignatureTargets] = useState<SignatureTarget[]>(NO_SIGNATURE_TARGETS);
-  const [signatureDismissed, setSignatureDismissed] = useState(false);
+  const [signing, setSigning] = useState<{ page: number; field?: SignatureTarget } | null>(null);
+  const placingSignature = useRef(false);
+  const [pendingStamp, setPendingStamp] = useState<{ pdf: PDFDocumentProxy; index: number; previous: number[][] } | null>(null);
+  // PDF.js exposes the editor before its image is ready for undo. Keep the field in place until insertion completes.
+  const stampRects = (index: number) => pendingStamp && pendingStamp.pdf === doc?.pdf && pendingStamp.index === index
+    ? pendingStamp.previous : markupRef.current?.stampRects(index) ?? [];
+  const [detection, setDetection] = useState<{ pdf: PDFDocumentProxy; page: number; targets: SignatureTarget[] } | null>(null);
+  const signatureTargets = detection?.targets.length && detection.pdf === doc?.pdf && detection.page === page
+    ? uncoveredTargets(detection.targets, stampRects(page - 1)) : [];
+  const [dismissedSignaturePages, setDismissedSignaturePages] = useState<number[]>([]);
   const [markup, setMarkup] = useState<MarkupState>({ marks: [], note: "", bookmarkedPages: null });
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>("pages");
   const [noteBox, setNoteBox] = useState<{ markId: string; anchor: { x: number; top: number; bottom: number }; quote: string; initial: string } | null>(null);
@@ -261,28 +315,45 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
   const [aiOpen, setAiOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [aiContext, setAiContext] = useState<AiContext | null>(null);
+  /** An attached program or script that is saved only once the reader has seen its full name and agreed. */
+  const [programToSave, setProgramToSave] = useState<{ file: Attachment; pdf: PDFDocumentProxy } | null>(null);
+  const programAsked = programToSave?.pdf === doc?.pdf ? programToSave : null;
+  const attachmentSave = useRef<AbortController | null>(null);
+  const [savingAttachment, setSavingAttachment] = useState(false);
+  // Reading an attachment out of a large PDF can take a while; there is no one to give it to once the document is gone.
+  useEffect(() => () => attachmentSave.current?.abort(), [doc?.pdf]);
   const [ocr, setOcr] = useState<OcrSession | null>(null);
   const [ocrVersion, setOcrVersion] = useState(0);
   const [ocrPhase, setOcrPhase] = useState<"running" | "done">("done");
 
   useLayoutEffect(() => {
-    if (active && window.folioDesktop && !focus && !dialog && !signing && !pending && !imageView) {
+    if (active && window.folioDesktop && !focus && !dialog && !signing && !pending && !imageView && !programAsked) {
       return trackTitlebar(headerRef.current!);
     }
-  }, [active, doc, focus, dialog, signing, pending, imageView]);
+  }, [active, doc, focus, dialog, signing, pending, imageView, programAsked]);
 
+  useEffect(() => { setSigning(current => current?.field ? current : null); }, [page]);
   useEffect(() => {
-    // Functional setters keep the same state when nothing changed, so a page flip doesn't re-render App.
-    setSigning(false); setSignatureTargets(targets => targets.length ? NO_SIGNATURE_TARGETS : targets); setSignatureDismissed(false);
     if (!doc || contentEditing) return;
     let cancelled = false;
-    const timer = setTimeout(() => {
+    const bus = busRef.current;
+    const refresh = () => {
       void detectSignatureTargets(doc.pdf, page).then(targets => {
-        if (!cancelled) setSignatureTargets(targets);
+        if (!cancelled) setDetection({ pdf: doc.pdf, page, targets });
       }).catch(() => {});
-    }, 350);
-    return () => { cancelled = true; clearTimeout(timer); };
+    };
+    // Undo and redo change stamp coverage without changing the PDF page or the saved notes.
+    const timer = setTimeout(refresh, 350);
+    bus?.on("editingaction", refresh);
+    bus?.on("editingstateschanged", refresh);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      bus?.off("editingaction", refresh);
+      bus?.off("editingstateschanged", refresh);
+    };
   }, [doc, page, contentEditing]);
+  useEffect(() => { setSigning(null); setDismissedSignaturePages([]); setDetection(null); }, [doc]);
 
   docRef.current = doc;
   preferencesRef.current = { sidebar, spread };
@@ -318,7 +389,13 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
     });
     trackPageImages(eventBus);
     const stopDrawingPointer = keepDrawingPointer(container);
-    const stopTextClickAway = finishTextOnClickAway(container, viewer, eventBus);
+    const stopTextEditing = enableTextEditing(container, viewer, eventBus);
+    const stopSignatureEditing = enableSignatureEditing(container, viewer, eventBus, {
+      isBusy: () => placingSignature.current,
+      isContentEditing: () => contentEditingRef.current,
+      onSelectStart: () => { setHighlightMenu(null); setImageMenu(null); setPinned(null); },
+      onStampChanged: markDirty,
+    });
     linkService.setViewer(viewer);
     const history = new LinkHistory(viewer, (state, followed) => {
       setNavigation(state);
@@ -392,7 +469,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
       });
     };
     container.addEventListener("wheel", onWheel, { passive: false });
-    return () => { stopTextClickAway(); stopDrawingPointer(); container.removeEventListener("wheel", onWheel); };
+    return () => { stopSignatureEditing(); stopTextEditing(); stopDrawingPointer(); container.removeEventListener("wheel", onWheel); };
   }, [tabs, tabKey]);
 
   useEffect(() => {
@@ -426,8 +503,14 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
   useEffect(() => {
     const viewer = viewerRef.current!;
     if (viewer.pagesCount) viewer.scrollMode = wheelPaging ? ScrollMode.PAGE : ScrollMode.VERTICAL;
-    if (wheelPaging) return enableWheelPaging(containerRef.current!, viewer);
+    if (wheelPaging || viewer.scrollMode === ScrollMode.PAGE) return enableWheelPaging(containerRef.current!, viewer);
   }, [wheelPaging, doc]);
+
+  useEffect(() => {
+    if (active && doc && !dialog && !signing && !pending && !imageView && !printCopy) {
+      return enableHandPan(containerRef.current!);
+    }
+  }, [active, doc, dialog, signing, pending, imageView, printCopy]);
 
   // ── Opening documents ───────────────────────────────────────────────
   const beginOpen = useCallback(() => {
@@ -440,7 +523,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
 
   const openBytes = useCallback(
     async (name: string, data: Uint8Array, password?: string, signal = beginOpen(), initialPage?: number,
-      edit?: { doc: OpenDoc; change: PdfChange }, exported?: OpenDoc, exportedOrder?: number[]) => {
+      edit?: { doc: OpenDoc; change: PdfChange }, exported?: OpenDoc, exportedPages?: DraftPage[]) => {
       const revision = edit?.doc;
       const viewer = viewerRef.current!;
       setLoading(true);
@@ -487,9 +570,9 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
         const prev = docRef.current;
         // Password-protected documents aren't stored by Folio (same rule as Recent).
         const reading = previous ? markupRef.current!.state : undefined;
-        if (reading?.bookmarkedPages && exportedOrder) {
+        if (reading?.bookmarkedPages && exportedPages) {
           const bookmarks = new Set(reading.bookmarkedPages);
-          reading.bookmarkedPages = exportedOrder.flatMap((n, i) => bookmarks.has(n) ? [i + 1] : []);
+          reading.bookmarkedPages = exportedPages.flatMap((p, i) => !p.source && bookmarks.has(p.page) ? [i + 1] : []);
         }
         persistRef.current = !password && !revision;
         const markupReady = markupRef.current!.load(id, persistRef.current, reading);
@@ -517,7 +600,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
         if (!revision) { nextSelection.current = null; setContentEditing(false); }
         setEditorDirty(false);
         setImageDraft(null);
-        setPageDraft(draft => revision && draft ? { order: draft.order } : null);
+        setPageDraft(draft => revision && draft ? { ...draft, copy: undefined } : null);
         setNumPages(pdf.numPages);
         setPage(lastPageRef.current);
         setPageInput(String(lastPageRef.current));
@@ -734,6 +817,28 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
     } catch { flash("Annotations aren’t supported for this document"); return false; }
   };
   const leaveEditMode = () => chooseTool("select");
+  const startSigning = async () => { if (await chooseTool("select")) setSigning({ page }); };
+  const dismissSignatureSuggestion = () => setDismissedSignaturePages(pages => pages.includes(page) ? pages : [...pages, page]);
+  const addSignature = async (pageNumber: number, image: SignatureImage, rect: number[], rememberAs?: string) => {
+    if (!doc || docRef.current !== doc || !active) throw new Error("The document changed. Open Sign again.");
+    if (placingSignature.current) throw new Error("Another signature is being placed.");
+    placingSignature.current = true;
+    setPendingStamp({ pdf: doc.pdf, index: pageNumber - 1, previous: stampRects(pageNumber - 1) });
+    try {
+      if (!(await chooseTool("select")) || docRef.current !== doc) throw new Error("The document changed. Open Sign again.");
+      await placeSignature(viewerRef.current!, doc.pdf, pageNumber, image, rect, !!signing);
+    } finally {
+      placingSignature.current = false;
+      setPendingStamp(null);
+    }
+    if (docRef.current !== doc) return;
+    markDirty();
+    if (rememberAs !== undefined) {
+      try { rememberSignature(image, rememberAs); }
+      catch { flash("Signature added to the page, but couldn't be remembered on this device."); return; }
+    }
+    flash(keys("Signature added. Ctrl+Z to undo; Save copy to export."));
+  };
   const insertImage = useCallback(async (file: File) => {
     const editor = contentRef.current, owner = docRef.current, viewer = viewerRef.current;
     if (!editor || !owner || !viewer) return;
@@ -762,14 +867,20 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
       if (request === imageLoad.current && docRef.current === owner) flash(err instanceof Error ? err.message : "Couldn't insert this image.");
     }
   }, [flash]);
-  const startSigning = async () => { if (await chooseTool("select")) setSigning(true); };
 
   useEffect(() => {
     if (!doc || tool !== "ink" || drawTool === "Pen") return;
-    return drawShapes(containerRef.current!, viewerRef.current!, drawTool, colors.ink!, (page, data) => {
-      void markupRef.current!.addShape(page, drawTool, data).catch(() => flash("Couldn't add the shape"));
-    });
-  }, [doc, tool, drawTool, colors.ink, scale, rotation, flash]);
+    const container = containerRef.current!, viewer = viewerRef.current!, markup = markupRef.current!;
+    if (drawTool === "Eraser") {
+      return drawShapes(container, viewer, { tool: drawTool, erase: (page, points, radius) => {
+        markup.eraseInk(page, points, radius, () => { if (!persistRef.current) markDirty(); });
+      } });
+    }
+    return drawShapes(container, viewer, { tool: drawTool, color: colors.ink!, fill: shapeFill, add: (page, data) => {
+      void markup.addShape(page, drawTool, data, drawTool !== "Arrow" && shapeFill !== "none")
+        .catch(() => flash("Couldn't add the shape"));
+    } });
+  }, [doc, tool, drawTool, shapeFill, colors.ink, scale, rotation, flash, markDirty]);
 
   const chooseColor = (hex: string) => {
     // The palette sets the color for the next passage. pdf.js leaves the last highlight selected.
@@ -820,7 +931,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
       if (toolRef.current !== "select" || e.button !== 0) return;
       const current = document.getSelection();
       if (current && !current.isCollapsed) return;
-      if ((e.target as HTMLElement).closest("a, .annotationCommentButton, .folio-content-layer")) return;
+      if ((e.target as HTMLElement).closest("a, .annotationCommentButton, .folio-content-layer, .stampEditor, .freeTextEditor")) return;
       const hit = markupRef.current?.markAt(e.clientX, e.clientY);
       if (!hit) return setHighlightMenu(null);
       const stage = container.parentElement!.getBoundingClientRect();
@@ -844,7 +955,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
     if (!container) return;
     const onClick = (e: MouseEvent) => {
       setImageMenu(null);
-      if ((e.target as Element).closest(".folio-content-layer")) return;
+      if ((e.target as Element).closest(".folio-content-layer, .stampEditor, .freeTextEditor")) return;
       if (toolRef.current !== "select" || e.button !== 0) return;
       const current = document.getSelection();
       if (current && !current.isCollapsed) return;
@@ -949,7 +1060,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
     return () => window.removeEventListener("pagehide", flush);
   }, []);
 
-  const currentBytes = async (doc = docRef.current, pages = pageOrder) => {
+  const currentBytes = async (doc = docRef.current, pages = organized) => {
     if (!doc || exporting.current === doc.pdf) return null;
     exporting.current = doc.pdf;
     const signal = opening.current!.signal;
@@ -966,7 +1077,9 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
         storage.setValue(key, data);
         keys.push(key);
       }
-      const annotated = storage.size > 0;
+      // An empty list requests the full PDF. For page copies, ignore marks on omitted pages, but keep form values.
+      const kept = pages?.length ? keptIndexes(pages) : null;
+      const annotated = [...storage].some(([, value]) => !kept || typeof value?.pageIndex !== "number" || kept.has(value.pageIndex));
       if (pages?.length) return { bytes: await copyPdfPages(doc.pdf, pages, signal, doc.password), annotated };
       return { bytes: annotated ? await doc.pdf.saveDocument() : await doc.pdf.getData(), annotated };
     } finally {
@@ -975,7 +1088,9 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
     }
   };
 
-  const copyName = pageOrder && doc ? doc.name.replace(/\.pdf$/i, "") + " (reordered).pdf" : doc?.name ?? "document.pdf";
+  const copyName = organized && doc ? doc.name.replace(/\.pdf$/i, "") + " (organized).pdf" : doc?.name ?? "document.pdf";
+  // Where the reader's page ended up in the organized copy; the first page if it was deleted.
+  const organizedPage = (n: number) => organized ? Math.max(1, organized.findIndex(p => !p.source && p.page === n) + 1) : n;
   const saveBytes = (bytes: Uint8Array) => {
     saveBlob(pdfBlob(bytes), copyName.toLowerCase().endsWith(".pdf") ? copyName : `${copyName}.pdf`);
   };
@@ -985,12 +1100,31 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
     const source = docRef.current;
     if (!source || (source.sourceId ?? source.id) !== (doc?.sourceId ?? doc?.id)) return;
     try {
-      const copy = await currentBytes(source, pages);
+      const copy = await currentBytes(source, pages.map(page => ({ page })));
       if (docRef.current !== source) return;
       if (!copy) { flash("Another export is in progress. Try again in a moment."); return; }
       saveBlob(pdfBlob(copy.bytes), source.name.replace(/\.pdf$/i, "") + " (selected pages).pdf");
     } catch {
       if (docRef.current === source) flash("Couldn't export the selected pages.");
+    }
+  };
+
+  const saveAttachment = async (file: Attachment, confirmed = false) => {
+    const source = docRef.current;
+    if (!source || attachmentSave.current) return;
+    if (!confirmed && runsWhenOpened(file.name)) { setProgramToSave({ file, pdf: source.pdf }); return; }
+    const save = attachmentSave.current = new AbortController();
+    setSavingAttachment(true);
+    try {
+      const bytes = await readAttachment(source.pdf.getData(), file, save.signal);
+      if (save.signal.aborted || docRef.current !== source) return;
+      // Without a type, Chromium guesses one from the bytes and adds its extension to a name that has none.
+      saveBlob(new Blob([bytes], { type: "application/octet-stream" }), file.name);
+    } catch (error) {
+      if (!save.signal.aborted && docRef.current === source) flash(error instanceof AttachmentError ? error.message : `Couldn't save ${file.name}.`);
+    } finally {
+      attachmentSave.current = null;
+      setSavingAttachment(false);
     }
   };
 
@@ -1020,15 +1154,15 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
     savingCopy.current = true;
     const revision = editRevision.current;
     try {
-      const copy = await currentBytes(doc, pageOrder);
+      const copy = await currentBytes(doc, organized);
       if (!copy || docRef.current !== doc) return;
-      const withText = await copyWithText(ocr, copy.bytes, pageOrder);
+      const withText = await copyWithText(ocr, copy.bytes, organized?.map(p => p.source ? 0 : p.page));
       if (docRef.current !== doc) return;
       const name = doc.sourceId ? copyName.replace(/\.pdf$/i, "") + " (edited).pdf" : copyName;
       const blob = pdfBlob(withText.bytes);
       saveBlob(blob, /\.pdf$/i.test(name) ? name : name + ".pdf");
       if (editRevision.current === revision) setDirty(false);
-      const changes = changesForCopy(doc, copy.annotated, pageOrder);
+      const changes = changesForCopy(doc, copy.annotated, organized);
       let historyMessage = "";
       if (changes.length && doc.historyAllowed && blob.size <= MAX_RECENT_FILE_BYTES) {
         try {
@@ -1042,10 +1176,10 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
       if (docRef.current !== doc) return;
       setError(null);
       if (doc.sourceId) {
-        await openBytes(name, withText.bytes, undefined, beginOpen(), pageOrder ? pageOrder.indexOf(pageRef.current) + 1 : pageRef.current, undefined, doc, pageOrder);
-      } else if (pageOrder) {
-        setPageDraft(draft => draft?.order === pageOrder ? { order: pageOrder, copy: withText.bytes } : draft);
-        flash(withText.problem ? savedMessage({ markup: copy.annotated, ...withText }) : "Downloading reordered copy", withText.problem ? 6000 : undefined);
+        await openBytes(name, withText.bytes, undefined, beginOpen(), organizedPage(pageRef.current), undefined, doc, organized);
+      } else if (organized) {
+        setPageDraft(draft => draft?.pages === organized ? { ...draft, copy: withText.bytes } : draft);
+        flash(withText.problem ? savedMessage({ markup: copy.annotated, ...withText }) : "Downloading organized copy", withText.problem ? 6000 : undefined);
       } else {
         flash(savedMessage({ markup: copy.annotated, ...withText }), withText.problem ? 6000 : undefined);
       }
@@ -1074,7 +1208,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
       if (!window.folioDesktop) { printPdfBytes(copy.bytes); return; }
       const snapshot = await loadPdf(copy.bytes, opening.current!.signal, source.password);
       if (docRef.current !== source) { void snapshot.loadingTask.destroy(); return; }
-      setPrintCopy({ pdf: snapshot, bytes: copy.bytes, page: pageOrder ? pageOrder.indexOf(page) + 1 : page, name: source.name });
+      setPrintCopy({ pdf: snapshot, bytes: copy.bytes, page: organizedPage(page), name: source.name });
     } catch {
       if (docRef.current === doc) setError("Couldn't print this document.");
     } finally {
@@ -1151,6 +1285,8 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
         document.documentElement.dataset.theme = event.newValue; setTheme(event.newValue);
       }
       if (event.key === "folio:night") setNight(event.newValue === "1");
+      if (event.key === "folio:reopen-last" || event.key === null) setReopenLast(event.newValue !== "0");
+      if (event.key === "folio:hide-navigation" || event.key === null) setHideNavigation(event.newValue === "1");
       if (event.key === "folio:wheel-paging") setWheelPaging(event.newValue === "1");
       if (event.key === "folio:scan-language" || event.key === null) setScanLanguages(scanLanguagesFrom(event.newValue));
     };
@@ -1244,7 +1380,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
       if (!docRef.current) return;
       // A dialog owns the keyboard, and closes itself on Escape. The reader's shortcuts are swallowed
       // rather than left to act on the document behind it (or to fall through to the browser's own).
-      if (dialog || pending || imageView) {
+      if (dialog || pending || imageView || programAsked) {
         const key = e.key.toLowerCase();
         if (mod && (["f", "s", "p", "=", "+", "-", "0", "\\"].includes(key) || (!typing && (key === "z" || key === "y")))) e.preventDefault();
         return;
@@ -1278,6 +1414,21 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
         setSidebar((s) => !s);
       } else if (typing || mod || e.altKey) {
         return;
+      } else if (!e.shiftKey && !e.defaultPrevented && /^Arrow(Up|Down|Left|Right)$/.test(e.key)) {
+        // The reader starts with focus on the document body, where native scrolling does nothing.
+        // Leave arrow keys to controls, text selections, and PDF annotations while editing.
+        const viewer = viewerRef.current, container = containerRef.current;
+        if (!viewer?.pdfDocument || !container || contentEditing || selection ||
+          Number(viewer.annotationEditorMode) !== AnnotationEditorType.NONE ||
+          (target !== document.body && target !== container && target !== innerRef.current) ||
+          document.querySelector('[aria-modal="true"], [role="menu"]')) return;
+        e.preventDefault();
+        if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+          const top = e.key === "ArrowDown" ? 48 : -48;
+          if (viewer.scrollMode === ScrollMode.PAGE) scrollOrTurn(container, viewer, top);
+          else container.scrollBy({ top });
+        } else if (e.key === "ArrowRight") viewer.nextPage();
+        else viewer.previousPage();
       } else if (selection && tool === "select" && /^h$/i.test(e.key)) {
         e.preventDefault();
         void quickHighlight(highlightColor);
@@ -1292,6 +1443,9 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
         else if (noteBox) setNoteBox(null);
         else if (searchOpen) setSearchOpen(false);
         else if (contentRef.current?.deselect()) return;
+        else if (Number(viewerRef.current?.annotationEditorMode) === AnnotationEditorType.STAMP) {
+          viewerRef.current!.annotationEditorMode = { mode: AnnotationEditorType.NONE };
+        }
         else if (contentEditing || tool !== "select") void leaveEditMode();
         else if (focus) toggleFocus();
       } else if (e.key === "f" || e.key === "F") {
@@ -1316,6 +1470,14 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
     return () => window.removeEventListener("keydown", onKey);
   });
 
+  const menuCommandRef = useRef<(command: "print") => void>(() => {});
+  menuCommandRef.current = (command) => {
+    if (tabs.active !== tabKey || command !== "print" || !docRef.current) return;
+    if (signing || dialog || pending || imageView || printCopy || document.querySelector('[aria-modal="true"]')) return;
+    void print();
+  };
+  useEffect(() => window.folioDesktop?.onMenuCommand?.((command) => menuCommandRef.current(command)), []);
+
   // ── Drag & drop anywhere ────────────────────────────────────────────
   useEffect(() => {
     let depth = 0;
@@ -1334,7 +1496,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
       if (!hasFiles(e)) return;
       e.preventDefault();
       depth++;
-      setDragging(true);
+      setDragging(!(e.dataTransfer?.types.includes("Files") && (e.target as Element)?.closest?.(".sidebar-organizer")));
     };
     const leave = (e: DragEvent) => {
       if (!hasFiles(e)) return;
@@ -1349,6 +1511,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
       e.preventDefault();
       depth = 0;
       setDragging(false);
+      if (e.dataTransfer?.files.length && (e.target as Element)?.closest?.(".sidebar-organizer")) return;
       const files = e.dataTransfer?.files;
       const url = !files?.length && e.dataTransfer ? droppedUrl(e.dataTransfer) : null;
       if (files?.length) openFiles(files);
@@ -1404,6 +1567,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
     <div
       className="app"
       data-focus={focus || undefined}
+      data-hide-navigation={hideNavigation || undefined}
       data-sidebar={(sidebar && !!doc && !focus) || undefined}
       data-night={night || undefined}
       data-content-edit={contentEditing || undefined}
@@ -1508,10 +1672,12 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
             onSelectPage={goTo}
             bookmarkedPages={markup.bookmarkedPages}
             onToggleBookmark={n => markupRef.current!.toggleBookmark(n)}
-            order={pageDraft?.order ?? null}
-            onOrder={order => setPageDraft(order ? { order } : null)}
-            onSaveOrder={download}
+            draft={pageDraft}
+            onDraft={setPageDraft}
+            onImport={source => insertedPdfs.current.add(source)}
+            onSaveDraft={download}
               onExportPages={exportPages}
+            savingAttachment={savingAttachment} onSaveAttachment={(file) => void saveAttachment(file)}
             onOpenCopy={pageDraft?.copy ? () => {
               tabs.open([{ kind: "bytes", name: copyName, data: pageDraft.copy!, password: doc.password }]);
             } : undefined}
@@ -1563,8 +1729,11 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
             <div className="color-pill" role="toolbar" aria-label="Annotation options">
               {tool === "ink" && (
                 <select className="draw-tool" aria-label="Drawing tool" value={drawTool}
-                  onChange={e => setDrawTool(e.target.value as typeof drawTool)}>
-                  {["Pen", "Rectangle", "Oval", "Arrow"].map(name => <option key={name}>{name}</option>)}
+                  onChange={e => {
+                    markupRef.current?.finishDrawing();
+                    setDrawTool(e.target.value as typeof drawTool);
+                  }}>
+                  {["Pen", "Eraser", "Rectangle", "Oval", "Arrow"].map(name => <option key={name}>{name}</option>)}
                 </select>
               )}
               {tool === "ink" && drawTool === "Pen" && (
@@ -1575,24 +1744,39 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
                   <option value={6}>Thick</option>
                 </select>
               )}
-              <div className="color-options" role="radiogroup" aria-label="Color">
-                {PALETTE[tool]!.map((c) => (
-                  <button
-                    key={c.hex}
-                    className={colors[tool] === c.hex ? "on" : ""}
-                    style={{ "--swatch": c.hex } as React.CSSProperties}
-                    onClick={() => chooseColor(c.hex)}
-                    title={c.name}
-                    role="radio"
-                    aria-checked={colors[tool] === c.hex}
-                  />
-                ))}
-              </div>
+              {canFill && (
+                <select className="draw-tool" aria-label="Fill" value={shapeFill}
+                  onChange={e => setShapeFill(e.target.value as Fill)}>
+                  <option value="none">No fill</option>
+                  <option value="ink">Ink fill</option>
+                  <option value="white">White fill</option>
+                </select>
+              )}
+              {tool === "ink" && drawTool === "Eraser" ? (
+                <span className="draw-hint">Click or drag over pen strokes</span>
+              ) : !(canFill && shapeFill === "white") && (
+                <div className="color-options" role="radiogroup" aria-label="Color">
+                  {PALETTE[tool]!.map((c) => (
+                    <button
+                      key={c.hex}
+                      className={colors[tool] === c.hex ? "on" : ""}
+                      style={{ "--swatch": c.hex } as React.CSSProperties}
+                      onClick={() => chooseColor(c.hex)}
+                      title={c.name}
+                      role="radio"
+                      aria-checked={colors[tool] === c.hex}
+                    />
+                  ))}
+                </div>
+              )}
               <span className="divider" />
               <button className="pill-btn" onClick={() => busRef.current!.dispatch("editingaction", { source: null, name: "undo" })} title={keys("Undo (Ctrl+Z)")}>
                 <Icon name="undo" size={16} />
               </button>
               <button className="pill-done" onClick={() => chooseTool("select")}>Done</button>
+              {canFill && shapeFill !== "none" && (
+                <span className="draw-hint fill-warning" role="status">Fills only cover content. Anyone can still copy the text.</span>
+              )}
             </div>
           )}
 
@@ -1699,7 +1883,8 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
         </main>
 
         {doc && historyOpen && !focus && <VersionHistoryPanel key={doc.sourceId ?? doc.id} id={doc.sourceId ?? doc.id}
-          allowed={doc.historyAllowed} active={active} pending={changesForCopy(doc, dirty || markup.marks.length > 0, pageOrder)}
+          allowed={doc.historyAllowed} active={active}
+          pending={changesForCopy(doc, dirty || markup.marks.some(mark => !keptOrganized || keptOrganized.has(mark.page)), organized)}
           canOpen={id => !tabs.all.some(t => t.contentId === id && t.dirty)}
           onOpen={(v, blob) => tabs.open([{ kind: "blob", name: v.name, blob }])}
           onDownload={(v, blob) => saveBlob(blob, v.name.replace(/\.pdf$/i, "") + ` (v${v.number}).pdf`)}
@@ -1746,6 +1931,10 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
       {dialog === "info" && doc && <InfoDialog key={doc.pdf.loadingTask.docId} pdf={doc.pdf} name={doc.name} size={doc.size} onClose={() => setDialog(null)} />}
       {printCopy && <PrintDialog pdf={printCopy.pdf} currentPage={printCopy.page} name={printCopy.name}
         onPrint={() => { printPdfBytes(printCopy.bytes); setPrintCopy(null); }} onClose={() => setPrintCopy(null)} />}
+      {programAsked && <SaveProgramDialog name={programAsked.file.name} onCancel={() => setProgramToSave(null)} onSave={() => {
+        setProgramToSave(null);
+        if (docRef.current?.pdf === programAsked.pdf) void saveAttachment(programAsked.file, true);
+      }} />}
       {dialog === "shortcuts" && <ShortcutsDialog onClose={() => setDialog(null)} />}
       {dialog === "about" && <AboutDialog onClose={() => setDialog(null)} />}
       {(dialog === "settings" || dialog === "ai-settings") && <SettingsDialog initialSection={dialog === "ai-settings" ? "Ask AI" : "General"}
@@ -1754,6 +1943,14 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
           setScanLanguages(next);
           try { localStorage.setItem("folio:scan-language", next.join("+")); }
           catch { flash("Scan languages changed, but couldn't save the preference."); }
+        }}
+        reopenLast={reopenLast} onReopenLast={next => {
+          if (writeSetting("folio:reopen-last", next ? "1" : "0")) setReopenLast(next);
+          else flash("Couldn't save the startup preference.");
+        }}
+        hideNavigation={hideNavigation} onHideNavigation={next => {
+          setHideNavigation(next);
+          if (!writeSetting("folio:hide-navigation", next ? "1" : "0")) flash("Couldn't save the toolbar preference.");
         }}
         wheelPaging={wheelPaging} onWheelPaging={(next) => {
           setWheelPaging(next);
@@ -1766,16 +1963,17 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
       {dialog === "upgrade" && <ChangelogDialog upgradeNotes={upgradeNotes} onClose={() => setDialog(null)} />}
       {doc && imageView && <ImageViewer pdf={doc.pdf} target={imageView} onClose={() => setImageView(null)} />}
       {dialog === "url" && <OpenUrlDialog key={linkDraft} initial={linkDraft} onClose={() => setDialog(null)} onSubmit={(url) => { setDialog(null); tabs.open([{ kind: "url", name: new URL(url).hostname, url }]); }} />}
-      {doc && signing && <SignatureDialog key={doc.id + ":" + page} pdf={doc.pdf} pageNumber={page} targets={signatureTargets}
-        onClose={() => setSigning(false)} onApprove={async (signature, rect) => {
-          await placeSignature(viewerRef.current!, doc.pdf, page, signature, rect);
-          markDirty(); setSignatureDismissed(true); flash(keys("Signature added. Ctrl+Z to undo; Save copy to export."));
-        }} />}
-      {doc && !contentEditing && !signing && signatureTargets.length > 0 && !signatureDismissed && <div className="signature-suggestion" role="status">
-        <span>{signatureTargets[0].kind === "field" ? "Signature field detected" : "Possible signature area"} on page {page}</span>
-        <button className="btn primary" onClick={startSigning}>Review signature</button>
-        <button className="pill-btn" aria-label="Dismiss signature suggestion" onClick={() => setSignatureDismissed(true)}><Icon name="close" size={14} /></button>
-      </div>}
+      {active && doc && !contentEditing && tool === "select" && !dialog && !signing && !imageView && !pending && viewerRef.current && busRef.current &&
+        <SignatureFields key={doc.id} pdf={doc.pdf} viewer={viewerRef.current} bus={busRef.current}
+          stampRects={stampRects} placing={!!pendingStamp} onSign={addSignature}
+          onCapture={(pageNumber, field) => setSigning({ page: pageNumber, field })} />}
+      {doc && signing && <SignatureDialog key={doc.id + ":" + signing.page} pdf={doc.pdf} pageNumber={signing.page}
+        targets={signing.field ? [signing.field] : signatureTargets} onClose={() => setSigning(null)}
+        onApprove={(image, rect, name) => addSignature(signing.page, image, rect, name)} />}
+      {active && doc && !contentEditing && tool === "select" && !signing && !dialog && signatureTargets.length > 0 && !dismissedSignaturePages.includes(page) &&
+        ((signatureTargets.length === 1 && signatureTargets[0].kind === "field") || signatureTargets.some(target => target.kind === "label")) &&
+        <SignatureSuggestion key={doc.id + ":" + page + ":" + signatureTargets.length} targets={signatureTargets} page={page} placing={!!pendingStamp} onSign={(image, rect) => addSignature(page, image, rect)}
+          onReview={startSigning} onDismiss={dismissSignatureSuggestion} />}
 
       {updateVersion && (
         <div className="update-card" role="status">

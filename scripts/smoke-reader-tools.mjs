@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { checkDrawing } from "./smoke-drawing.mjs";
 import { checkImageInsertion } from "./smoke-image-insertion.mjs";
+import { checkAttachments } from "./smoke-attachments.mjs";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
@@ -268,6 +270,189 @@ async function captureDownload(app, file) {
   }, file);
 }
 
+async function checkSignatureFields(app, page, folder) {
+  const labels = "BT /F 12 Tf 30 190 Td (Approved by:) Tj 0 -110 Td (Initials) Tj ET";
+  const lines = [
+    "q 1 0 0 1 30 225 cm 0 0 m 200 0 l S Q BT /F 12 Tf 30 208 Td (Signature) Tj ET",
+    "BT /F 12 Tf 30 140 Td (Initials: ____________) Tj ET",
+    "30 65 m 170 65 l S BT /F 12 Tf 30 50 Td (Witness signature) Tj ET",
+    "BT /F 10 Tf 30 20 Td (Your signature confirms approval.) Tj ET",
+  ].join("\n");
+  // Page 4 has no PDF signature field: a sentence that mentions signing, then a captioned rule.
+  const prose = [
+    "BT /F 10 Tf 30 250 Td (This agreement may be amended only by a) Tj 0 -14 Td (writing signed by both parties.) Tj ET",
+    "30 65 m 170 65 l S BT /F 12 Tf 30 50 Td (Witness signature) Tj ET",
+  ].join("\n");
+  const form = testPdf([
+    "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 8 0 R 11 0 R] >> >>",
+    "<< /Type /Pages /Count 4 /Kids [3 0 R 4 0 R 9 0 R 12 0 R] >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [20 30 320 330] /Rotate 90 /Annots [5 0 R 8 0 R] >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F 6 0 R >> >> /Contents 7 0 R >>",
+    "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Applicant signature) /Rect [30 110 230 155] /P 3 0 R /F 4 >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Length ${labels.length} >>\nstream\n${labels}\nendstream`,
+    "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Approval initials) /Rect [45 60 107 92] /P 3 0 R /F 4 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Annots [11 0 R] /Resources << /Font << /F 6 0 R >> >> /Contents 10 0 R >>",
+    `<< /Length ${lines.length} >>\nstream\n${lines}\nendstream`,
+    "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Witness signature) /Rect [30 65 170 105] /P 9 0 R /F 4 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F 6 0 R >> >> /Contents 13 0 R >>",
+    `<< /Length ${prose.length} >>\nstream\n${prose}\nendstream`,
+  ]);
+  await app.evaluate(({ BrowserWindow }, data) => BrowserWindow.getAllWindows()[0].webContents.send(
+    "folio:open-file", { name: "Signature fields.pdf", data: Buffer.from(data) }), form);
+  const hint = page.getByRole("region", { name: "Signature suggestion" });
+  const field = page.getByRole("button", { name: "Sign Applicant signature", exact: true });
+  const initials = page.getByRole("button", { name: "Sign Approval initials", exact: true });
+  const fieldPicker = page.getByRole("dialog", { name: "Sign Applicant signature", exact: true });
+  async function clickAtPageFraction(button, x, y) {
+    await button.scrollIntoViewIfNeeded();
+    const position = await button.evaluate((el, point) => {
+      const paper = el.closest(".page").querySelector(".canvasWrapper").getBoundingClientRect();
+      const bounds = el.getBoundingClientRect();
+      return { x: paper.x + point.x * paper.width - bounds.x - el.clientLeft,
+        y: paper.y + point.y * paper.height - bounds.y - el.clientTop };
+    }, { x, y });
+    await button.click({ position });
+  }
+  await field.waitFor();
+  await page.getByRole("button", { name: "Edit mode", exact: true }).click();
+  await field.waitFor({ state: "hidden" });
+  await page.getByRole("button", { name: "Sign", exact: true }).click();
+  await page.getByRole("dialog", { name: "Sign page 1", exact: true }).getByRole("button", { name: "Cancel" }).click();
+  await field.waitFor();
+  const saved = await page.evaluate(() => {
+    const entries = Object.entries(localStorage).filter(([key]) => key === "folio:signature" || key.startsWith("folio:signature:"));
+    for (const [key] of entries) localStorage.removeItem(key);
+    return entries;
+  });
+  await initials.click();
+  const capture = page.getByRole("dialog", { name: "Sign page 1", exact: true });
+  const image = JSON.parse(saved[0][1]).url.split(",")[1];
+  await capture.getByLabel("Upload signature photo").setInputFiles({ name: "first.png", mimeType: "image/png", buffer: Buffer.from(image, "base64") });
+  assert.equal(await capture.getByRole("combobox", { name: "Signature placement" }).locator("option:checked").innerText(), "Approval initials");
+  await capture.getByRole("button", { name: "Cancel" }).click();
+  await page.evaluate(entries => { for (const [key, value] of entries) localStorage.setItem(key, value); }, saved);
+  await page.getByTitle(/^Zoom in/).click();
+  // Hit the PDF field's real center after zooming a rotated page with an offset crop box.
+  await clickAtPageFraction(field, (132.5 - 30) / 300, (130 - 20) / 300);
+  await fieldPicker.getByRole("button", { name: "Full name", exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  await fieldPicker.waitFor({ state: "hidden" });
+  assert.equal(await page.locator(".stampEditor").count(), 0);
+  await field.press("Enter");
+  await fieldPicker.getByRole("button", { name: "Full name", exact: true }).waitFor();
+  await page.keyboard.press("ControlOrMeta+=");
+  await fieldPicker.getByRole("button", { name: "Full name", exact: true }).click();
+  await field.waitFor({ state: "hidden" });
+  await initials.click();
+  await page.getByRole("dialog", { name: "Sign Approval initials" }).getByRole("button", { name: "Signature 1", exact: true }).click();
+  await initials.waitFor({ state: "hidden" });
+  assert.equal(await page.getByRole("dialog", { name: "Sign page 1" }).count(), 0);
+  // Two saved marks can share a name, so the shortcut shows each mark's image.
+  const other = saved.map(([key, value]) => ({ key, ...JSON.parse(value) }))
+    .find(mark => mark.key === "folio:signature" || mark.name !== "Full name");
+  await page.evaluate(mark => localStorage.setItem("folio:signature:same-name-check", JSON.stringify(mark)),
+    { url: other.url, width: other.width, height: other.height, name: "Full name" });
+  await page.keyboard.press("ControlOrMeta+z");
+  await initials.waitFor();
+  const sameName = hint.getByRole("button", { name: "Sign with Full name", exact: true });
+  await sameName.first().waitFor();
+  const shown = await sameName.locator("img").evaluateAll(images => images.map(image => image.src));
+  assert.equal(shown.length, 2);
+  assert.notEqual(shown[0], shown[1], "marks that share a name show different images");
+  assert.ok(shown.includes(other.url));
+  await hint.getByRole("button", { name: "Sign with Signature 1", exact: true }).waitFor();
+  await sameName.nth(shown.indexOf(other.url)).click();
+  await initials.waitFor({ state: "hidden" });
+  await hint.waitFor({ state: "hidden" });
+  await page.evaluate(() => localStorage.removeItem("folio:signature:same-name-check"));
+  await page.keyboard.press("ControlOrMeta+z");
+  await initials.waitFor();
+  await hint.getByRole("button", { name: "Sign with Signature 1", exact: true }).waitFor();
+  await page.keyboard.press("ControlOrMeta+Comma");
+  await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Storage", exact: true }).click();
+  await page.getByRole("button", { name: "Forget Full name", exact: true }).click();
+  await page.keyboard.press("Escape");
+  await hint.getByRole("button", { name: "Sign with Signature 1" }).click();
+  await hint.waitFor({ state: "hidden" });
+  console.log("ok  native signature fields support capture, keyboard selection, zoom and undo");
+
+  await page.getByTitle("Next page").click();
+  await hint.getByRole("button", { name: "Review signature" }).click();
+  const placement = page.getByRole("combobox", { name: "Signature placement" });
+  assert.match(await placement.locator("option:checked").innerText(), /Approved by/);
+  const approve = page.getByRole("button", { name: "Approve and add signature" });
+  await approve.click();
+  await page.getByRole("dialog", { name: "Sign page 2" }).waitFor({ state: "hidden" });
+  const inferred = page.locator('.page[data-page-number="2"]').getByRole("button", { name: "Sign Initials", exact: true });
+  await inferred.click();
+  await page.getByRole("dialog", { name: "Sign Initials", exact: true }).getByRole("button", { name: "Signature 1", exact: true }).click();
+  await inferred.waitFor({ state: "hidden" });
+  await hint.waitFor({ state: "hidden" });
+  await page.evaluate(entries => { for (const [key, value] of entries) localStorage.setItem(key, value); }, saved);
+  await page.getByTitle("Next page").click();
+  const thirdPage = page.locator('.page[data-page-number="3"]');
+  const printed = thirdPage.getByRole("button", { name: "Sign Signature", exact: true });
+  const printedInitials = thirdPage.getByRole("button", { name: "Sign Initials", exact: true });
+  await printed.waitFor();
+  assert.equal(await thirdPage.locator(".signature-hit").count(), 3, "two printed lines and one native field");
+  // Click the ink itself, first on the drawn rule, then on underscores beside the initials label.
+  await clickAtPageFraction(printed, 130 / 300, 1 - 225 / 300);
+  await page.getByRole("dialog", { name: "Sign Signature", exact: true }).getByRole("button", { name: "Full name", exact: true }).click();
+  await printed.waitFor({ state: "hidden" });
+  await clickAtPageFraction(printedInitials, 105 / 300, 1 - 139 / 300);
+  await page.getByRole("dialog", { name: "Sign Initials", exact: true }).getByRole("button", { name: "Signature 1", exact: true }).click();
+  await printedInitials.waitFor({ state: "hidden" });
+  await thirdPage.locator(".stampEditor canvas").nth(1).waitFor();
+  assert.equal(await page.getByRole("dialog", { name: "Sign page 3", exact: true }).count(), 0);
+  await page.keyboard.press("ControlOrMeta+z");
+  await printedInitials.waitFor();
+  await page.keyboard.press("ControlOrMeta+Shift+z");
+  await thirdPage.locator(".stampEditor canvas").nth(1).waitFor();
+  await printedInitials.waitFor({ state: "hidden" });
+  // A sentence that mentions signing is not a place to sign; the captioned rule on the same page is.
+  await page.getByTitle("Next page").click();
+  const fourthPage = page.locator('.page[data-page-number="4"]');
+  await fourthPage.getByRole("button", { name: "Sign Witness signature", exact: true }).waitFor();
+  assert.equal(await fourthPage.locator(".signature-hit").count(), 1);
+  await page.getByRole("button", { name: "Sign", exact: true }).click();
+  const fourthDialog = page.getByRole("dialog", { name: "Sign page 4", exact: true });
+  // With two saved marks nothing is preselected, and the placement list appears once a mark is chosen.
+  await fourthDialog.getByRole("combobox", { name: "Saved signature" }).selectOption({ label: "Signature 1" });
+  // The page's places to sign reach the dialog shortly after the page turn.
+  const placements = fourthDialog.getByRole("combobox", { name: "Signature placement" }).locator("option");
+  await placements.filter({ hasText: "Witness signature" }).waitFor({ state: "attached" });
+  assert.deepEqual(await placements.allTextContents(), ["Witness signature", "Choose a position on this page"]);
+  await fourthDialog.getByRole("button", { name: "Cancel" }).click();
+  await fourthDialog.waitFor({ state: "hidden" });
+  assert.equal(await hint.count(), 0, "contract prose is not suggested as a signing area");
+  const file = path.join(folder, "signed-fields.pdf");
+  await captureDownload(app, file);
+  await page.keyboard.press("ControlOrMeta+s");
+  assert.equal(await app.evaluate(() => globalThis.folioReordered), "completed");
+  assert.equal(readFileSync(file, "latin1").match(/\/Subtype\s*\/Stamp\b/g)?.length, 6);
+  const stampCenters = await page.evaluate(async bytes => {
+    const task = pdfjsLib.getDocument({ data: Uint8Array.from(bytes) });
+    try {
+      const pdf = await task.promise;
+      return await Promise.all([1, 3].map(async number => {
+        const annotations = await (await pdf.getPage(number)).getAnnotations();
+        return annotations.filter(a => a.subtype === "Stamp").map(({ rect: [x1, y1, x2, y2] }) =>
+          [Math.round((x1 + x2) / 2), Math.round((y1 + y2) / 2)]);
+      }));
+    } finally { await task.destroy(); }
+  }, Array.from(readFileSync(file)));
+  const [nativeCenters, printedCenters] = stampCenters;
+  assert.equal(nativeCenters.length, 2);
+  for (const [x, y] of [[130, 132.5], [76, 76]]) {
+    assert.ok(nativeCenters.some(([cx, cy]) => Math.abs(cx - x) < 2 && Math.abs(cy - y) < 2), JSON.stringify(nativeCenters));
+  }
+  assert.equal(printedCenters.length, 2);
+  assert.ok(printedCenters.some(([x, y]) => Math.abs(x - 130) < 2 && Math.abs(y - 245) < 2), JSON.stringify(printedCenters));
+  assert.ok(printedCenters.some(([x, y]) => x > 98 && x < 113 && Math.abs(y - 154) < 2), JSON.stringify(printedCenters));
+  console.log("ok  on-page signing finds native fields, printed rules, underscores and standalone captions, ignores sentences that mention signing, and exports marks at the chosen positions");
+}
+
 async function checkPenDrawing(app, page, folder, shots) {
   const blank = testPdf(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 480 320] /Resources << >> >>"]);
@@ -285,15 +470,25 @@ async function checkPenDrawing(app, page, folder, shots) {
     if (name === "Thick") {
       await zoom.click();
       await page.getByRole("menuitem", { name: "Fit width" }).click();
-      await layer.waitFor();
     }
-    const size = await layer.boundingBox();
-    const position = { x: Math.floor(size.width * 0.2), y: Math.floor(size.height * (0.3 + index * 0.15)) };
-    // Wait for the ink layer to receive the pointer after a page opens or changes scale.
-    await layer.hover({ position });
-    const box = await layer.boundingBox();
-    const x = box.x + position.x;
-    const y = box.y + position.y;
+    // The ink layer can disappear or move during a redraw, even just after hover succeeds.
+    const deadline = Date.now() + 10_000;
+    let start;
+    while (Date.now() < deadline) {
+      await layer.waitFor({ timeout: Math.max(1, deadline - Date.now()) });
+      const before = await layer.boundingBox();
+      if (!before) continue;
+      const position = { x: Math.floor(before.width * 0.2), y: Math.floor(before.height * (0.3 + index * 0.15)) };
+      await layer.hover({ position, timeout: Math.max(1, deadline - Date.now()) });
+      const after = await layer.boundingBox();
+      if (after && before.x === after.x && before.y === after.y &&
+          before.width === after.width && before.height === after.height) {
+        start = { x: after.x + position.x, y: after.y + position.y };
+        break;
+      }
+    }
+    assert.ok(start, `the ink layer did not settle before the ${name} pen stroke`);
+    const { x, y } = start;
     await page.mouse.down();
     assert.ok(await layer.evaluate(el => el.classList.contains("drawing")), `${name} pen did not start a stroke`);
     await page.mouse.move(x + 25, y - 10);
@@ -377,8 +572,19 @@ async function checkContentEditing(app, page, folder, shots) {
   const item = name => sheet.getByRole("button", { name, exact: true });
   const input = sheet.getByRole("textbox", { name: "Edit text on page" });
   const save = page.getByRole("button", { name: "Save copy", exact: true });
-  await sheet.locator(".textLayer").getByText("Original", { exact: true }).first().waitFor();
+  const uneditedLine = sheet.locator(".textLayer").getByText("Original", { exact: true }).first();
+  await uneditedLine.waitFor();
   await page.screenshot({ path: path.join(shots, "before-pdf-edit.png") });
+  await page.getByRole("button", { name: "Highlight", exact: true }).click();
+  await page.keyboard.down("Shift");
+  await uneditedLine.evaluate(span => {
+    const text = span.firstChild;
+    getSelection().setBaseAndExtent(text, 0, text, text.length);
+  });
+  await page.waitForFunction(() => getSelection().toString() === "Original");
+  await page.keyboard.up("Shift");
+  await sheet.locator(".highlightEditor").waitFor();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
   await openEditor();
   const rotation = page.getByTitle("Rotate (R)");
   await rotation.click();
@@ -434,17 +640,17 @@ async function checkContentEditing(app, page, folder, shots) {
         await p.render({ canvas, viewport: p.getViewport({ scale: 1 }) }).promise;
         const g = canvas.getContext("2d");
         pages.push({ text: (await p.getTextContent()).items.map(x => x.str).filter(Boolean),
-          images: [30, 45, 100].map(x => [...g.getImageData(x, 160, 1, 1).data]), annotations: (await p.getAnnotations()).length });
+          images: [30, 45, 100].map(x => [...g.getImageData(x, 160, 1, 1).data]), annotations: (await p.getAnnotations()).map(a => a.subtype) });
       }
       return pages;
     } finally { await task.destroy(); }
   }, Array.from(readFileSync(file)));
   const red = [255, 0, 0, 255], blue = [0, 0, 255, 255], white = [255, 255, 255, 255];
   assert.deepEqual(result, [
-    { text: ["Revised", "Original"], images: [blue, white, red], annotations: 0 },
-    { text: ["Original", "Original"], images: [red, white, red], annotations: 0 },
+    { text: ["Revised", "Original"], images: [blue, white, red], annotations: ["Highlight"] },
+    { text: ["Original", "Original"], images: [red, white, red], annotations: [] },
   ]);
-  console.log("ok  edited copy contains replacement text and image pixels only at the chosen placements");
+  console.log("ok  edited copy preserves the highlight and changes only the chosen text and image placements");
 
   await openEditor();
   await item("Original").click();
@@ -599,6 +805,127 @@ async function checkArabicEditing(app, page, folder, shots) {
   console.log("ok  Arabic ligatures, diacritics, and numbers survive editing, saving, and reopening");
 }
 
+// Type 3 digits with meaningless glyph names and no ToUnicode map, so text extraction returns control codes.
+function unreadableTextPdf(glyphScale = 0.001, fontSize = 24, placement = "70 100 Td", first = 1) {
+  const digits = ["abcdefg", "fgbc", "abged", "abgcd", "fgbc", "afgcd"];
+  const bars = { a: "100 640 300 80", b: "340 360 80 320", c: "340 40 80 320", d: "100 0 300 80",
+    e: "80 40 80 320", f: "80 360 80 320", g: "100 320 300 80" };
+  const shapes = [digits[5], digits[2], "dot", digits[3], digits[0]].map(shape =>
+    shape === "dot" ? "180 0 120 120 re f" : [...shape].map(bar => `${bars[bar]} re f`).join(" "));
+  const stream = s => `<< /Length ${s.length} >>\nstream\n${s}\nendstream`;
+  const names = shapes.map((_, i) => `/q${i}`);
+  const codes = shapes.map((_, i) => (first + i).toString(16).padStart(2, "0")).join("");
+  return testPdf([
+    "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F 4 0 R >> >> /Contents 5 0 R >>",
+    `<< /Type /Font /Subtype /Type3 /FontBBox [0 0 500 720] /FontMatrix [${glyphScale} 0 0 ${glyphScale} 0 0] /FirstChar ${first} /LastChar ${first + 4} `
+      + `/Widths [500 500 500 500 500] /Encoding << /Differences [${first} ${names.join(" ")}] >> /Resources << >> `
+      + `/CharProcs << ${names.map((name, i) => `${name} ${i + 6} 0 R`).join(" ")} >> >>`,
+    stream(`BT /F ${fontSize} Tf ${placement} <${codes}> Tj ET`),
+    ...shapes.map(shape => stream(`500 0 d0 ${shape}`)),
+  ]);
+}
+
+async function checkUnreadableEditing(app, page, folder, shots) {
+  const open = async (name, bytes) => {
+    await app.evaluate(({ BrowserWindow }, file) => BrowserWindow.getAllWindows()[0].webContents.send(
+      "folio:open-file", { name: file.name, data: Buffer.from(file.bytes) }), { name, bytes: Array.from(Buffer.from(bytes)) });
+    await page.window.waitForFunction(name => document.title.startsWith(name), name);
+    await page.getByRole("button", { name: "Edit mode", exact: true }).click();
+  };
+  const sheet = page.locator('.page[data-page-number="1"]');
+  const targets = sheet.locator(".folio-content-target");
+  const item = name => sheet.getByRole("button", { name, exact: true });
+  const input = sheet.getByRole("textbox", { name: "Edit text on page" });
+  const middle = async locator => {
+    const [box, paper] = await Promise.all([locator.boundingBox(), sheet.boundingBox()]);
+    return (box.x + box.width / 2 - paper.x) / paper.width;
+  };
+  const assertCentered = async (name, expected) => {
+    await item(name).waitFor();
+    const actual = await middle(item(name));
+    assert.ok(Math.abs(actual - expected) < 0.01, `${name} is centered at ${actual}, not ${expected}`);
+  };
+
+  await open("Unreadable text.pdf", unreadableTextPdf());
+  await targets.first().waitFor();
+  const center = await middle(targets.first());
+  await item("Unreadable text").click();
+  assert.equal(await input.inputValue(), "", "unreadable codes are not offered for editing");
+  assert.equal(await input.getAttribute("placeholder"), "New text");
+  assert.equal(await sheet.locator(".folio-old-text").count(), 0, "the original stays visible");
+  await page.getByText("Folio can't read this text. Your replacement will use a different font.").waitFor();
+  await page.screenshot({ path: path.join(shots, "unreadable-edit.png") });
+  for (const nothing of ["", "   "]) {
+    await input.fill(nothing);
+    await input.press("Enter");
+    await input.waitFor({ state: "detached" });
+    await targets.first().click();
+    assert.equal(await input.inputValue(), "", "a blank box leaves the line alone");
+  }
+  await input.fill("73.25");
+  await input.press("Enter");
+  await assertCentered("73.25", center);
+  await page.screenshot({ path: path.join(shots, "unreadable-edit-after.png") });
+  await item("73.25").click();
+  await input.fill("123,456.78");
+  await input.press("Enter");
+  await assertCentered("123,456.78", center);
+  const file = path.join(folder, "unreadable-copy.pdf");
+  await captureDownload(app, file);
+  await page.getByRole("button", { name: "Save copy", exact: true }).click();
+  assert.equal(await app.evaluate(() => globalThis.folioReordered), "completed");
+  await open("Reopened replacement.pdf", readFileSync(file));
+  await item("123,456.78").click();
+  assert.equal(await input.inputValue(), "123,456.78");
+  await input.fill("9.10");
+  await input.press("Enter");
+  await assertCentered("9.10", center);
+  await captureDownload(app, path.join(folder, "unreadable-edited-again.pdf"));
+  await page.getByRole("button", { name: "Save copy", exact: true }).click();
+  assert.equal(await app.evaluate(() => globalThis.folioReordered), "completed");
+
+  // All five visible glyphs map to whitespace (tab through carriage return). The field must fit above the footer.
+  await open("Unreadable footer.pdf", unreadableTextPdf(0.001, 24, "70 8 Td", 9));
+  const footer = item("Unreadable text");
+  await footer.press("Enter");
+  await input.waitFor();
+  const [field, original, paper] = await Promise.all([input.boundingBox(), footer.boundingBox(), sheet.boundingBox()]);
+  assert.ok(field.y >= paper.y && field.y + field.height <= original.y, "the field fits above the original text");
+  assert.equal(await input.inputValue(), "");
+  await input.press("Escape");
+
+  await open("Small Type 3 size.pdf", unreadableTextPdf(0.01, 2.4));
+  const originalHeight = (await targets.first().boundingBox()).height;
+  await targets.first().click();
+  await input.fill("73.25");
+  await input.press("Enter");
+  await item("73.25").waitFor();
+  const replacementHeight = (await item("73.25").boundingBox()).height;
+  assert.ok(replacementHeight > originalHeight * 0.7, `replacement is ${replacementHeight}px tall, original ${originalHeight}px`);
+
+  // A tilted line's page-aligned box is much taller than its text, which must not inflate the replacement.
+  await open("Tilted text.pdf", unreadableTextPdf(0.001, 24, "0.866 0.5 -0.5 0.866 70 80 Tm"));
+  await targets.first().click();
+  const typed = await input.evaluate(el => parseFloat(el.style.fontSize));
+  const pageScale = (await sheet.boundingBox()).width / 200;
+  assert.ok(Math.abs(typed / pageScale - 24) < 1, `tilted text is edited at ${typed / pageScale}pt, not 24pt`);
+  await input.press("Escape");
+
+  const words = "BT /F 16 Tf 20 150 Td (This is an exam-) Tj 0 -20 Td (ple of split words.) Tj ET";
+  await open("Split word.pdf", testPdf([
+    "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F 4 0 R >> >> /Contents 5 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", `<< /Length ${words.length} >>\nstream\n${words}\nendstream`,
+  ]));
+  await item("This is an exam-").click();
+  assert.equal(await input.inputValue(), "This is an exam-", "a word split by a hyphen stays readable");
+  await input.fill("This is one exam-");
+  await input.press("Enter");
+  await item("This is one exam-").waitFor();
+  console.log("ok  unreadable text can be replaced, stays centered, and survives saving and reopening");
+}
+
 export function linkHistoryPdf() {
   const content = "BT /F 16 Tf 40 1100 Td (Follow a PDF link, then go Back.) Tj ET";
   return testPdf([
@@ -716,7 +1043,12 @@ async function checkLinkHistory(app, page, shots) {
   const link = (n, name) => page.locator(`.page[data-page-number="${n}"] .annotationLayer a[href$="#${name}"]`);
   const position = () => page.locator(".viewer-container").evaluate(el => ({ top: el.scrollTop, left: el.scrollLeft }));
   const zoom = () => page.getByTitle("Zoom", { exact: true }).innerText();
+  // Automatic zoom refits as the sidebar slides in. Use a fixed zoom so the starting
+  // position stays the same while the recorder starts and until the link is clicked.
+  await page.getByTitle("Zoom", { exact: true }).click();
+  await page.getByRole("menuitem", { name: "75%", exact: true }).click();
   await link(1, "second").waitFor();
+  assert.equal(await zoom(), "75%");
   await page.locator(".viewer-container").evaluate(el => { el.scrollTop = 50; });
   const start = await position(), startZoom = await zoom();
   const record = process.env.FOLIO_LINK_VIDEO === "1";
@@ -808,6 +1140,202 @@ async function checkLinkHistory(app, page, shots) {
   console.log("ok  internal links and outlines support a one-time Back hint, contextual More commands, per-tab position and zoom, shortcuts and forward branching");
 }
 
+// One labeled page per entry, so a copy's pages can be told apart by their text.
+function labeledPdf(labels) {
+  const objects = ["<< /Type /Catalog /Pages 2 0 R >>",
+    `<< /Type /Pages /Count ${labels.length} /Kids [${labels.map((_, i) => `${4 + 2 * i} 0 R`).join(" ")}] >>`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
+  for (const label of labels) {
+    const text = `BT /F 24 Tf 40 300 Td (${label}) Tj ET`;
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F 3 0 R >> >> /Contents ${objects.length + 2} 0 R >>`,
+      `<< /Length ${text.length} >>\nstream\n${text}\nendstream`);
+  }
+  return testPdf(objects);
+}
+
+async function readCopy(page, file) {
+  return page.evaluate(async bytes => {
+    const task = pdfjsLib.getDocument({ data: Uint8Array.from(bytes) });
+    try {
+      const pdf = await task.promise;
+      const pages = [];
+      for (let n = 1; n <= pdf.numPages; n++) {
+        const p = await pdf.getPage(n);
+        pages.push({ rotation: p.rotate, text: (await p.getTextContent()).items.map(i => i.str).join(" ").trim() });
+      }
+      return pages;
+    } finally { await task.destroy(); }
+  }, Array.from(readFileSync(file)));
+}
+
+async function checkOrganizePages(app, page, folder, shots) {
+  const labels = ["First page", "Second page", "Third page", "Fourth page"];
+  await app.evaluate(({ BrowserWindow }, pdf) => BrowserWindow.getAllWindows()[0].webContents.send(
+    "folio:open-file", { name: "Organize.pdf", data: Buffer.from(pdf) }), labeledPdf(labels));
+  await page.window.waitForFunction(() => document.title.startsWith("Organize.pdf"));
+  const toggle = page.getByRole("button", { name: /Toggle sidebar/ });
+  if (await toggle.getAttribute("aria-pressed") !== "true") await toggle.click();
+  await page.getByRole("tab", { name: "Pages", exact: true }).click();
+  const sidebar = page.locator("aside.sidebar");
+  const thumb = n => sidebar.locator(`.thumb[data-page="${n}"]`);
+  const expectShown = async expected => {
+    await page.waitForFunction(order => {
+      const thumbs = document.querySelectorAll("aside.sidebar .thumb");
+      return thumbs.length === order.length && order.every((n, i) => Number(thumbs[i].dataset.page) === n);
+    }, expected);
+  };
+  const picked = () => sidebar.locator('.thumb[aria-pressed="true"]').evaluateAll(els => els.map(el => Number(el.dataset.page)));
+  const modifier = process.platform === "darwin" ? "Meta" : "Control";
+
+  // The thumbnail menu opens the organizer with its change made; Undo brings the pages back, selected.
+  await thumb(2).click();
+  await thumb(3).click({ modifiers: ["Shift"] });
+  await thumb(3).click({ button: "right" });
+  const menuDelete = page.getByRole("menuitem", { name: "Delete 2 pages" });
+  await menuDelete.waitFor();
+  const panel = await sidebar.boundingBox(), popup = await page.getByRole("menu", { name: "Page actions" }).boundingBox();
+  await page.window.screenshot({ path: path.join(shots, "organize-pages-menu.png"), clip: {
+    x: panel.x, y: panel.y, width: Math.max(panel.width, popup.x + popup.width + 10 - panel.x), height: panel.height,
+  } });
+  await menuDelete.click();
+  const organizer = page.getByRole("complementary", { name: "Organize pages" });
+  await organizer.waitFor();
+  await expectShown([1, 4]);
+  await page.waitForFunction(() => document.activeElement?.matches('aside .thumb[data-key="4"]'));
+  await organizer.getByRole("button", { name: "Undo", exact: true }).click();
+  await expectShown([1, 2, 3, 4]);
+  assert.deepEqual(await picked(), [2, 3]);
+
+  // Every page selected: nothing can be deleted, by button or key.
+  await thumb(1).click();
+  await thumb(4).click({ modifiers: ["Shift"] });
+  assert.deepEqual(await picked(), [1, 2, 3, 4]);
+  assert.ok(await organizer.getByRole("button", { name: "Delete 4 pages" }).isDisabled());
+  await page.keyboard.press("Delete");
+  await expectShown([1, 2, 3, 4]);
+  await thumb(3).click({ modifiers: [modifier] });
+  await thumb(1).click({ modifiers: [modifier] });
+  assert.deepEqual(await picked(), [2, 4]);
+  await sidebar.screenshot({ path: path.join(shots, "organize-pages-selected.png") });
+
+  // Delete and Backspace delete; the shortcuts undo and redo inside the organizer, not the reader's edits.
+  await page.keyboard.press("Delete");
+  await expectShown([1, 3]);
+  await page.keyboard.press("ControlOrMeta+z");
+  await expectShown([1, 2, 3, 4]);
+  await page.keyboard.press("ControlOrMeta+Shift+z");
+  await expectShown([1, 3]);
+  await page.keyboard.press("ControlOrMeta+z");
+  await thumb(2).click();
+  await page.keyboard.press("Backspace");
+  await expectShown([1, 3, 4]);
+  // Dragging is covered by the reorder check; dragging here hangs Playwright on Windows CI.
+  await thumb(4).click();
+  await organizer.getByLabel("Move page 4 to").fill("1");
+  await organizer.getByRole("button", { name: "Move", exact: true }).click();
+  await expectShown([4, 1, 3]);
+
+  await thumb(4).click();
+  await thumb(1).click({ modifiers: ["ControlOrMeta"] });
+  await sidebar.screenshot({ path: path.join(shots, "organizer-before-rotation.png") });
+  await organizer.getByRole("button", { name: "Rotate right", exact: true }).click();
+  await organizer.getByRole("button", { name: "Rotate left", exact: true }).click();
+  await organizer.getByRole("button", { name: "Undo", exact: true }).click();
+  await sidebar.screenshot({ path: path.join(shots, "organizer-after-rotation.png") });
+  const file = path.join(folder, "organized.pdf");
+  await captureDownload(app, file);
+  await organizer.getByRole("button", { name: "Save organized copy" }).click();
+  await organizer.getByRole("button", { name: "Open organized copy" }).waitFor();
+  assert.equal(await app.evaluate(() => globalThis.folioReordered), "completed");
+  const copy = await readCopy(page, file);
+  assert.deepEqual(copy.map(p => p.text), ["Fourth page", "First page", "Third page"]);
+  assert.deepEqual(copy.map(p => p.rotation), [90, 90, 0]);
+  await organizer.getByRole("button", { name: "Done", exact: true }).click();
+  await expectShown([1, 2, 3, 4]);
+  console.log("ok  organizing pages deletes and rotates selected pages, supports undo, and saves the draft order");
+
+  // Select files through the real input without showing a platform file picker during this hidden run.
+  const picker = page.getByLabel("PDF to insert", { exact: true });
+  await picker.evaluate(input => { input.click = () => {}; });
+  await thumb(2).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Insert PDF after selection…" }).click();
+  const incoming = { name: "Appendix.pdf", mimeType: "application/pdf", buffer: Buffer.from(labeledPdf(["Appendix A", "Appendix B"])) };
+  await sidebar.screenshot({ path: path.join(shots, "organizer-before-insert.png") });
+  await picker.setInputFiles(incoming);
+  const imported = sidebar.getByRole("button", { name: /from Appendix.pdf, position/ });
+  await imported.nth(1).waitFor();
+  assert.deepEqual(await imported.evaluateAll(nodes => nodes.map(n => n.getAttribute("aria-label"))),
+    ["Page 1 from Appendix.pdf, position 3", "Page 2 from Appendix.pdf, position 4"]);
+  await sidebar.screenshot({ path: path.join(shots, "organizer-after-insert.png") });
+  await organizer.getByRole("button", { name: "Undo", exact: true }).click();
+  assert.equal(await imported.count(), 0);
+  await organizer.getByRole("button", { name: "Redo", exact: true }).click();
+  await imported.first().click();
+  await organizer.getByRole("button", { name: "Rotate right", exact: true }).click();
+  await organizer.getByLabel("Move page 1 to").fill("1");
+  await organizer.getByRole("button", { name: "Move", exact: true }).click();
+  const insertedFile = path.join(folder, "with-appendix.pdf");
+  await captureDownload(app, insertedFile);
+  await organizer.getByRole("button", { name: "Save organized copy" }).click();
+  await organizer.getByRole("button", { name: "Open organized copy" }).waitFor();
+  assert.equal(await app.evaluate(() => globalThis.folioReordered), "completed");
+  const inserted = await readCopy(page, insertedFile);
+  assert.deepEqual(inserted.map(p => p.text), ["Appendix A", "First page", "Second page", "Appendix B", "Third page", "Fourth page"]);
+  assert.deepEqual(inserted.map(p => p.rotation), [90, 0, 0, 0, 0, 0]);
+  for (const [placement, expected] of [["start", 1], ["before", 3], ["end", 7]]) {
+    await sidebar.locator('.thumb[data-key="2"]').click();
+    await organizer.getByLabel("Insert pages at").selectOption(placement);
+    await organizer.getByRole("button", { name: "Insert PDF…" }).click();
+    await picker.setInputFiles({ name: "Cover.pdf", mimeType: "application/pdf", buffer: Buffer.from(labeledPdf(["Cover"])) });
+    await sidebar.getByRole("button", { name: `Page 1 from Cover.pdf, position ${expected}`, exact: true }).waitFor();
+    await organizer.getByRole("button", { name: "Undo", exact: true }).click();
+    await sidebar.getByRole("button", { name: /from Cover.pdf/ }).waitFor({ state: "detached" });
+  }
+  await organizer.evaluate((element, bytes) => {
+    const dataTransfer = new DataTransfer();
+    for (const name of ["First dropped.pdf", "Second dropped.pdf"]) {
+      dataTransfer.items.add(new File([Uint8Array.from(bytes)], name, { type: "application/pdf" }));
+    }
+    element.dispatchEvent(new DragEvent("drop", { dataTransfer, bubbles: true, cancelable: true }));
+  }, Array.from(Buffer.from(labeledPdf(["Dropped page"]))));
+  await sidebar.getByRole("button", { name: "Page 1 from Second dropped.pdf, position 8", exact: true }).waitFor();
+  await organizer.getByRole("button", { name: "Undo", exact: true }).click();
+  const protectedPdf = readFileSync(new URL("./fixtures/protected-organizer.pdf", import.meta.url));
+  await picker.setInputFiles({ name: "Protected.pdf", mimeType: "application/pdf", buffer: protectedPdf });
+  await organizer.getByRole("alert").filter({ hasText: "Protected PDFs cannot be inserted." }).waitFor();
+  assert.equal(await imported.count(), 2);
+  await organizer.getByRole("button", { name: "Cancel", exact: true }).click();
+  // The single-page AES-256 fixture was made with PDFium EPDF_SetEncryption. Rotation must preserve its password.
+  await app.evaluate(({ BrowserWindow }, data) => BrowserWindow.getAllWindows()[0].webContents.send(
+    "folio:open-file", { name: "Protected.pdf", data: Buffer.from(data) }), Array.from(protectedPdf));
+  await page.locator('input[type=password]').fill("folio-test-reader");
+  await page.locator('input[type=password]').press("Enter");
+  await page.window.waitForFunction(() => document.title.startsWith("Protected.pdf"));
+  if (await toggle.getAttribute("aria-pressed") !== "true") await toggle.click();
+  await page.getByRole("tab", { name: "Pages", exact: true }).click();
+  await sidebar.getByRole("button", { name: "Organize pages" }).click();
+  assert.ok(await organizer.getByRole("button", { name: "Insert PDF…" }).isDisabled());
+  await organizer.getByRole("button", { name: "Rotate left" }).click();
+  const protectedCopy = path.join(folder, "protected-rotated.pdf");
+  await captureDownload(app, protectedCopy);
+  await organizer.getByRole("button", { name: "Save organized copy" }).click();
+  await organizer.getByRole("button", { name: "Open organized copy" }).waitFor();
+  assert.equal(await app.evaluate(() => globalThis.folioReordered), "completed");
+  const protection = await page.evaluate(async bytes => {
+    const open = password => pdfjsLib.getDocument({ data: Uint8Array.from(bytes), password });
+    const locked = open(undefined);
+    try { await locked.promise; return "missing password protection"; }
+    catch (err) { if (err.name !== "PasswordException") throw err; }
+    finally { await locked.destroy(); }
+    const unlocked = open("folio-test-reader");
+    try { return (await (await unlocked.promise).getPage(1)).rotate; }
+    finally { await unlocked.destroy(); }
+  }, Array.from(readFileSync(protectedCopy)));
+  assert.equal(protection, 270);
+  await organizer.getByRole("button", { name: "Done", exact: true }).click();
+  console.log("ok  PDF insertion, selection, rotation, history, and password protection");
+}
+
 export async function checkReaderTools(app, page, folder, shots) {
   const settings = () => page.keyboard.press(process.platform === "darwin" ? "Meta+Comma" : "Control+Comma");
   const wheelSwitch = page.getByRole("switch", { name: "Scroll one page at a time" });
@@ -822,6 +1350,65 @@ export async function checkReaderTools(app, page, folder, shots) {
   assert.equal(await wheelSwitch.getAttribute("aria-checked"), "false");
   await wheelSwitch.click();
   await page.keyboard.press("Escape");
+  const reader = page.locator(".viewer-container");
+  const chooseZoom = async name => {
+    await page.getByTitle("Zoom", { exact: true }).click();
+    await page.getByRole("menuitem", { name, exact: true }).click();
+  };
+  const position = () => reader.evaluate(el => ({
+    top: el.scrollTop, left: el.scrollLeft, remaining: el.scrollHeight - el.clientHeight - el.scrollTop,
+    page: el.querySelector(".page").dataset.pageNumber,
+  }));
+  await chooseZoom("300%");
+  await reader.evaluate(el => el.scrollTo(0, 0));
+  await reader.press("ArrowDown");
+  const firstStep = await position();
+  assert.equal(firstStep.page, "1");
+  assert.ok(firstStep.top > 0);
+  await wheel({ deltaY: 3, deltaMode: 1 });
+  const afterWheel = await position();
+  assert.equal(afterWheel.page, "1");
+  assert.ok(afterWheel.top > firstStep.top);
+
+  const frame = await reader.boundingBox();
+  const x = frame.x + frame.width / 2, y = frame.y + frame.height / 2;
+  await page.mouse.move(x, y);
+  await page.keyboard.down("Space");
+  await page.mouse.down();
+  await page.mouse.move(x - 100, y - 70, { steps: 3 });
+  await page.mouse.up();
+  await page.keyboard.up("Space");
+  const panned = await position();
+  assert.ok(panned.left > afterWheel.left && panned.top > afterWheel.top);
+  assert.equal(panned.page, "1");
+  assert.equal(await reader.getAttribute("data-hand-pan"), null);
+  assert.equal(await page.evaluate(() => document.getSelection().isCollapsed), true);
+
+  // Moving to an edge stops there, even with trackpad momentum. A fresh input turns.
+  await reader.evaluate(el => {
+    el.scrollTop = el.scrollHeight - el.clientHeight - 10;
+    for (const deltaY of [6, 10, 25, 100, 8]) el.dispatchEvent(new WheelEvent("wheel", { deltaY, cancelable: true }));
+  });
+  const lastStep = await position();
+  assert.equal(lastStep.page, "1");
+  assert.ok(lastStep.remaining <= 1);
+  await page.keyboard.press("ArrowDown");
+  await atPage(2);
+  assert.ok((await position()).top < 60);
+  await page.keyboard.press("ArrowUp");
+  await atPage(1);
+  assert.ok((await position()).remaining <= 1, "backward turns land at the bottom");
+  await wheel({ deltaY: -3, deltaMode: 1 });
+  assert.ok((await position()).remaining > 1);
+  await atPage(1);
+  console.log("ok  arrow keys and wheel reach each page edge, and Space-drag pans without selecting text");
+
+  // The reader still turns immediately when a whole page fits, despite the toolbar padding.
+  await chooseZoom("Fit page");
+  await page.locator(".viewer-container").press("ArrowDown");
+  await atPage(2);
+  await page.keyboard.press("ArrowUp");
+  await atPage(1);
   await page.locator(".viewer-container").hover();
   await page.mouse.wheel(0, 100);
   await atPage(2);
@@ -980,7 +1567,7 @@ export async function checkReaderTools(app, page, folder, shots) {
   assert.equal(marks.length, 2);
   assert.ok(marks[0].includes("Highlight") && marks[0].includes("FreeText") && marks[1].includes("Highlight"));
   await page.getByRole("tab", { name: "Outline" }).click();
-  await page.getByRole("button", { name: "Reorder pages" }).click();
+  await page.getByRole("button", { name: "Organize pages" }).click();
   await thumb(1).dragTo(thumb(2));
   assert.equal(await thumb(1).getAttribute("aria-label"), "Page 1, position 2");
   await page.getByLabel("Move page 1 to").fill("3");
@@ -988,8 +1575,8 @@ export async function checkReaderTools(app, page, folder, shots) {
   assert.equal(await thumb(1).getAttribute("aria-label"), "Page 1, position 3");
   const file = path.join(folder, "reordered.pdf");
   await captureDownload(app, file);
-  await page.getByRole("button", { name: "Save reordered copy" }).click();
-  const openCopy = page.getByRole("button", { name: "Open reordered copy" });
+  await page.getByRole("button", { name: "Save organized copy" }).click();
+  const openCopy = page.getByRole("button", { name: "Open organized copy" });
   await openCopy.waitFor();
   assert.equal(await app.evaluate(() => globalThis.folioReordered), "completed");
   const result = await page.evaluate(async bytes => {
@@ -1000,7 +1587,7 @@ export async function checkReaderTools(app, page, folder, shots) {
         const pages = [];
         for (let n = 1; n <= pdf.numPages; n++) {
           const p = await pdf.getPage(n);
-          pages.push({ text: (await p.getTextContent()).items.map(i => i.str).join(" "),
+          pages.push({ rotation: p.rotate, text: (await p.getTextContent()).items.map(i => i.str).join(" "),
             marks: (await p.getAnnotations()).map(a => a.subtype) });
         }
         const [bookmark] = await pdf.getOutline();
@@ -1018,8 +1605,8 @@ export async function checkReaderTools(app, page, folder, shots) {
   assert.ok(reordered.pages[2].marks.includes("FreeText") && reordered.pages[2].marks.includes("Highlight"));
   assert.ok(reordered.pages.at(-1).marks.includes("Highlight"));
   await openCopy.click();
-  await page.window.waitForFunction(() => document.title.includes("(reordered).pdf"));
-  console.log("ok  reordered PDF pages, bookmark destinations and annotations match the sidebar order");
+  await page.window.waitForFunction(() => document.title.includes("(organized).pdf"));
+  console.log("ok  organized PDF pages, bookmark destinations and annotations match the sidebar order");
 
   await app.evaluate(({ BrowserWindow }, form) => BrowserWindow.getAllWindows()[0].webContents.send(
     "folio:open-file", { name: "Form.pdf", data: Buffer.from(form) }), formPdf());
@@ -1044,24 +1631,29 @@ export async function checkReaderTools(app, page, folder, shots) {
     } finally { await task.destroy(); }
   }, Array.from(readFileSync(selectedForm))), "A filled field");
   await documents.getByRole("button", { name: "Close Form.pdf, unsaved changes" }).waitFor();
-  await page.getByRole("button", { name: "Reorder pages" }).click();
+  await page.getByRole("button", { name: "Organize pages" }).click();
   await page.getByLabel("Move page 1 to").fill("2");
   await page.getByRole("button", { name: "Move", exact: true }).click();
-  await captureDownload(app, path.join(folder, "reordered-form.pdf"));
+  await captureDownload(app, path.join(folder, "organized-form.pdf"));
   await page.keyboard.press("ControlOrMeta+s");
   await openCopy.click();
   assert.equal(await app.evaluate(() => globalThis.folioReordered), "completed");
-  await page.window.waitForFunction(() => document.title.startsWith("Form (reordered).pdf"));
+  await page.window.waitForFunction(() => document.title.startsWith("Form (organized).pdf"));
   await documents.getByRole("button", { name: "Close Form.pdf", exact: true }).waitFor();
   await page.getByTitle("Next page").click();
   assert.equal(await page.locator('.page[data-page-number="2"] .textWidgetAnnotation input').inputValue(), "A filled field");
-  console.log("ok  the normal Save shortcut and Open reordered copy preserve filled form fields");
+  console.log("ok  the normal Save shortcut and Open organized copy preserve filled form fields");
+  await checkSignatureFields(app, page, folder);
   await checkScanSelection(app, page);
   await checkContentEditing(app, page, folder, shots);
   await checkImageInsertion(app, page, folder, shots);
   await checkRightToLeftEditing(app, page, shots);
   await checkArabicEditing(app, page, folder, shots);
+  await checkUnreadableEditing(app, page, folder, shots);
   await checkLinkHistory(app, page, shots);
   await checkPageExport(app, page, folder, shots);
+  await checkAttachments(app, page, folder, shots);
+  await checkOrganizePages(app, page, folder, shots);
   await checkPenDrawing(app, page, folder, shots);
+  await checkDrawing(app, page, folder, shots, captureDownload);
 }

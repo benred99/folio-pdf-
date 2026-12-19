@@ -1,8 +1,11 @@
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { renderThumbnail, type OutlineItem, type PDFDocumentProxy } from "./pdf";
+import { isEncrypted, loadPdf, renderThumbnail, type OutlineItem, type PDFDocumentProxy } from "./pdf";
+import { checkPageCount, readPdfBlob } from "./pdfInput";
 import { Icon } from "./icons";
-import { IS_MAC } from "./platform";
+import { firstAttachments, MAX_ATTACHMENTS, type Attachment } from "./attachments";
+import { deletePages, draftChanged, movePage, pageKey, rotatePages, startDraft, stepDraft, withPages, type DraftPage, type PageDraft } from "./organize";
+import { IS_MAC, keys } from "./platform";
 import { anchoredScrollTop, loadPageSizes, rowAt, thumbLayout, THUMB_ROW_EXTRA, type PageSize } from "./thumbnails";
 
 interface Props {
@@ -13,10 +16,14 @@ interface Props {
   bookmarkedPages: number[] | null;
   onToggleBookmark: (n: number) => void;
   onSelectDest: (dest: unknown) => void;
-  order: number[] | null;
-  onOrder: (order: number[] | null) => void;
-  onSaveOrder: () => Promise<void>;
+  draft: PageDraft | null;
+  onDraft: (draft: PageDraft | null) => void;
+  onImport: (pdf: PDFDocumentProxy) => void;
+  onSaveDraft: () => Promise<void>;
   onExportPages: (pages: number[]) => Promise<void>;
+  /** A file is being read for saving: one at a time. */
+  savingAttachment: boolean;
+  onSaveAttachment: (file: Attachment) => void;
   onOpenCopy?: () => void;
   tab: SidebarTab;
   onTab: (tab: SidebarTab) => void;
@@ -24,25 +31,112 @@ interface Props {
   noteCount: number;
 }
 
-export type SidebarTab = "pages" | "outline" | "notes";
+export type SidebarTab = "pages" | "outline" | "notes" | "files";
 
-export function Sidebar({ pdf, page, rotation, onSelectPage, onSelectDest, order, onOrder, onSaveOrder, onOpenCopy, onExportPages,
-  tab, onTab: setTab, notes, noteCount, bookmarkedPages, onToggleBookmark }: Props) {
+type PageAction = "delete" | "left" | "right" | "insert";
+
+export function Sidebar({ pdf, page, rotation, onSelectPage, onSelectDest, draft, onDraft, onImport, onSaveDraft, onOpenCopy, onExportPages,
+  savingAttachment, onSaveAttachment, tab: chosenTab, onTab: setTab, notes, noteCount, bookmarkedPages, onToggleBookmark }: Props) {
   const [outline, setOutline] = useState<OutlineItem[] | null>(null);
   const [bookmarkedOnly, setBookmarkedOnly] = useState(false);
+  const [organizerPick, setOrganizerPick] = useState<string[] | null>(null);
+
+  const [{ files, more: moreFiles }, setFiles] = useState<{ files: Attachment[]; more: boolean }>({ files: [], more: false });
 
   useEffect(() => {
     setOutline(null);
     pdf.getOutline().then((o) => setOutline((o as OutlineItem[] | null) ?? []));
   }, [pdf]);
 
-  if (order) return (
-    <PageOrganizer pdf={pdf} page={page} rotation={rotation} onSelect={onSelectPage}
-      order={order} onOrder={onOrder} onSave={onSaveOrder} onOpenCopy={onOpenCopy} />
-  );
-  return (
+  useEffect(() => {
+    let current = true;
+    setFiles({ files: [], more: false });
+    // A PDF whose attachment list can't be read is still a PDF to read: it just gets no Files tab.
+    firstAttachments(pdf).then(found => { if (current) setFiles(found); }, () => {});
+    return () => { current = false; };
+  }, [pdf]);
+
+  // Most PDFs carry no files, so the tab is there only for the ones that do.
+  const tab = chosenTab === "files" && !files.length ? "pages" : chosenTab;
+
+  const fileInput = useRef<HTMLInputElement>(null);
+  const insertionIndex = useRef(0);
+  const importRequest = useRef<AbortController | null>(null);
+  const [insertAllowed, setInsertAllowed] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState("");
+  const [importedKeys, setImportedKeys] = useState<string[]>([]);
+  useEffect(() => {
+    let current = true;
+    isEncrypted(pdf).then(protectedPdf => { if (current) setInsertAllowed(!protectedPdf); }, () => {});
+    return () => { current = false; };
+  }, [pdf]);
+  useEffect(() => () => importRequest.current?.abort(), [pdf, draft]);
+  const chooseFile = (index: number) => {
+    insertionIndex.current = index;
+    fileInput.current?.click();
+  };
+  const insertFiles = async (files: File[], index: number) => {
+    if (!draft || !files.length || !insertAllowed || importRequest.current) return;
+    const request = new AbortController();
+    importRequest.current = request;
+    setImporting(true);
+    setImportError("");
+    const opened: PDFDocumentProxy[] = [];
+    const added: DraftPage[] = [];
+    try {
+      for (const file of files) {
+        const source = await loadPdf(await readPdfBlob(file, request.signal), request.signal);
+        opened.push(source);
+        if (await isEncrypted(source)) throw new Error("Protected PDFs cannot be inserted.");
+        checkPageCount(draft.pages.length + added.length + source.numPages);
+        const entry = { pdf: source, name: file.name };
+        for (let page = 1; page <= source.numPages; page++) added.push({ page, source: entry });
+      }
+      request.signal.throwIfAborted();
+      for (const source of opened) onImport(source);
+      opened.length = 0;
+      setImportedKeys(added.map(pageKey));
+      onDraft(withPages(draft, [...draft.pages.slice(0, index), ...added, ...draft.pages.slice(index)]));
+    } catch (error) {
+      if (!request.signal.aborted) setImportError(error instanceof Error && error.name === "PasswordException"
+        ? "Protected PDFs cannot be inserted." : error instanceof Error ? error.message : "Couldn’t insert that PDF.");
+    } finally {
+      for (const source of opened) void source.loadingTask.destroy().catch(() => {});
+      if (importRequest.current === request) { importRequest.current = null; setImporting(false); }
+    }
+  };
+
+  // The thumbnail menu opens the organizer with its change already made, so Undo can take it back.
+  const organize = (pages?: number[], action?: PageAction) => {
+    const start = startDraft(pdf.numPages);
+    let pick = pages?.map(String) ?? null;
+    let next = start;
+    if (action === "delete" && pick) {
+      const result = deletePages(start.pages, new Set(pick));
+      next = withPages(start, result.pages);
+      pick = [pageKey(result.next)];
+    } else if (pick && (action === "left" || action === "right")) {
+      next = withPages(start, rotatePages(start.pages, new Set(pick), action === "left" ? -90 : 90));
+    }
+    setImportError("");
+    setImportedKeys([]);
+    setOrganizerPick(pick);
+    if (action === "insert") chooseFile(pages?.at(-1) ?? start.pages.length);
+    onDraft(next);
+  };
+
+  return <>
+    <input hidden ref={fileInput} type="file" multiple aria-label="PDF to insert" accept="application/pdf,.pdf" onChange={event => {
+      const files = Array.from(event.currentTarget.files ?? []);
+      event.currentTarget.value = "";
+      void insertFiles(files, insertionIndex.current);
+    }} />
+    {draft ? <PageOrganizer pdf={pdf} page={page} rotation={rotation} onSelect={onSelectPage}
+      draft={draft} onDraft={onDraft} onSave={onSaveDraft} onOpenCopy={onOpenCopy} initialPick={organizerPick} importedKeys={importedKeys}
+      insertAllowed={insertAllowed} importing={importing} importError={importError} onChooseFile={chooseFile} onInsert={insertFiles} /> : (
     <aside className={`sidebar tab-${tab}`}>
-      <div className="sidebar-tabs" role="tablist">
+      <div className={`sidebar-tabs ${files.length ? "with-files" : ""}`} role="tablist">
         <button role="tab" aria-selected={tab === "pages"} className={tab === "pages" ? "on" : ""} onClick={() => setTab("pages")}>
           Pages
         </button>
@@ -52,6 +146,11 @@ export function Sidebar({ pdf, page, rotation, onSelectPage, onSelectDest, order
         <button role="tab" aria-selected={tab === "notes"} className={tab === "notes" ? "on" : ""} onClick={() => setTab("notes")}>
           Notes{noteCount > 0 && <span className="tab-count">{noteCount}</span>}
         </button>
+        {files.length > 0 && (
+          <button role="tab" aria-selected={tab === "files"} className={tab === "files" ? "on" : ""} onClick={() => setTab("files")}>
+            Files
+          </button>
+        )}
       </div>
       {tab === "pages" && (
         <button type="button" className="bookmark-filter" aria-pressed={bookmarkedOnly} disabled={bookmarkedPages === null}
@@ -62,9 +161,26 @@ export function Sidebar({ pdf, page, rotation, onSelectPage, onSelectDest, order
       <div className="sidebar-scroll">
         {tab === "notes" ? (
           notes
+        ) : tab === "files" ? (
+          <ul className="attachments" aria-label="Attached files">
+            {files.map(file => (
+              <li key={file.id}>
+                <Icon name="file" size={16} />
+                <div className="attachment-text">
+                  <span className="attachment-name" title={file.name}>{file.name}</span>
+                  {file.description && <span className="attachment-description">{file.description}</span>}
+                </div>
+                <button className="icon-btn" disabled={savingAttachment} onClick={() => onSaveAttachment(file)}
+                  aria-label={`Save ${file.name}`} title={`Save ${file.name}`}>
+                  <Icon name="download" size={15} />
+                </button>
+              </li>
+            ))}
+            {moreFiles && <li className="attachments-more">Only the first {MAX_ATTACHMENTS} files are listed.</li>}
+          </ul>
         ) : tab === "pages" ? (
           <Thumbnails pdf={pdf} page={page} rotation={rotation}
-            onSelect={onSelectPage} onExportPages={onExportPages}
+            onSelect={onSelectPage} onExportPages={onExportPages} onOrganize={organize} insertAllowed={insertAllowed}
             bookmarkedPages={bookmarkedPages} onToggleBookmark={onToggleBookmark} bookmarkedOnly={bookmarkedOnly} />
         ) : outline === null ? null : outline.length === 0 ? (
           <div className="empty-outline">
@@ -79,15 +195,15 @@ export function Sidebar({ pdf, page, rotation, onSelectPage, onSelectDest, order
           </ul>
         )}
       </div>
-      {tab !== "notes" && pdf.numPages > 1 && (
+      {tab !== "notes" && tab !== "files" && (
         <div className="organize-actions">
-          <button className="link small" onClick={() => onOrder(Array.from({ length: pdf.numPages }, (_, i) => i + 1))}>
-            <Icon name="grid" size={14} /> Reorder pages
+          <button className="link small" onClick={() => organize()}>
+            <Icon name="grid" size={14} /> Organize pages
           </button>
         </div>
       )}
-    </aside>
-  );
+    </aside>)}
+  </>;
 }
 
 function OutlineNode({ item, onSelect, depth }: { item: OutlineItem; onSelect: (d: unknown) => void; depth: number }) {
@@ -125,27 +241,108 @@ interface ThumbnailProps {
   onSelect: (n: number) => void;
 }
 
-function PageOrganizer({ pdf, page, rotation, onSelect, order, onOrder, onSave, onOpenCopy }: ThumbnailProps & {
-  order: number[];
-  onOrder: Props["onOrder"];
-  onSave: Props["onSaveOrder"];
-  onOpenCopy?: () => void;
-}) {
-  const [selected, setSelected] = useState(page);
-  const [saving, setSaving] = useState(false);
-  const position = order.indexOf(selected) + 1;
-  const changed = order.some((n, i) => n !== i + 1);
+/** A row of the thumbnail list: which page it shows, and its key in the organizer's draft. */
+interface ThumbRow extends DraftPage { key: string }
 
-  const select = (n: number) => { setSelected(n); onSelect(n); };
-  const move = (source: number, to: number) => {
-    if (saving || !Number.isInteger(to) || to < 1 || to > order.length) return;
-    const from = order.indexOf(source);
-    if (from < 0 || from === to - 1) return;
-    const next = order.slice();
-    next.splice(from, 1);
-    next.splice(to - 1, 0, source);
-    onOrder(next);
-    select(source);
+// Ctrl-click (⌘-click on macOS) toggles a page, Shift-click selects the range from the anchor.
+// Returns null for a plain click, which selects just that page.
+function extendSelection(e: ReactMouseEvent, key: string, keys: readonly string[], selected: ReadonlySet<string>, anchor: string | null) {
+  const toggle = IS_MAC ? e.metaKey : e.ctrlKey;
+  if (e.shiftKey) {
+    const to = keys.indexOf(key);
+    const from = anchor === null ? -1 : keys.indexOf(anchor);
+    const start = from < 0 ? to : from;
+    const next = toggle ? new Set(selected) : new Set<string>();
+    for (let i = Math.min(start, to); i <= Math.max(start, to); i++) next.add(keys[i]);
+    return next;
+  }
+  if (!toggle) return null;
+  const next = new Set(selected);
+  if (next.has(key)) next.delete(key); else next.add(key);
+  return next;
+}
+
+function PageOrganizer({ pdf, page, rotation, onSelect, draft, onDraft, onSave, onOpenCopy, initialPick, importedKeys, insertAllowed, importing, importError, onChooseFile, onInsert }: ThumbnailProps & {
+  draft: PageDraft;
+  onDraft: Props["onDraft"];
+  onSave: Props["onSaveDraft"];
+  onOpenCopy?: () => void;
+  initialPick: string[] | null;
+  importedKeys: string[];
+  insertAllowed: boolean;
+  importing: boolean;
+  importError: string;
+  onChooseFile: (index: number) => void;
+  onInsert: (files: File[], index: number) => Promise<void>;
+}) {
+  const ref = useRef<HTMLElement>(null);
+  const [picked, setPicked] = useState(() => new Set(initialPick ?? [String(page)]));
+  const [anchor, setAnchor] = useState<string | null>(() => initialPick?.at(-1) ?? String(page));
+  const [writingCopy, setSaving] = useState(false);
+  const saving = writingCopy || importing;
+  const [placement, setPlacement] = useState("after");
+  useEffect(() => {
+    if (importedKeys.length) { setPicked(new Set(importedKeys)); setAnchor(importedKeys.at(-1)!); }
+  }, [importedKeys]);
+  // A thumbnail-menu action replaces the thumbnail that had focus. Focus its page here once the list draws it.
+  useEffect(() => {
+    const key = initialPick?.at(-1);
+    if (key === undefined) return;
+    let frame = 0, tries = 0;
+    const focus = () => {
+      const thumb = ref.current?.querySelector<HTMLElement>(`.thumb[data-key="${CSS.escape(key)}"]`);
+      if (thumb) thumb.focus({ preventScroll: true });
+      else if (++tries < 30) frame = requestAnimationFrame(focus);
+    };
+    focus();
+    return () => cancelAnimationFrame(frame);
+  }, []);
+  const rows = useMemo(() => draft.pages.map((p): ThumbRow => ({ ...p, key: pageKey(p) })), [draft.pages]);
+  const rowKeys = useMemo(() => rows.map(row => row.key), [rows]);
+  const selected = useMemo(() => rowKeys.filter(key => picked.has(key)), [rowKeys, picked]);
+  const activeKey = anchor !== null && picked.has(anchor) && rowKeys.includes(anchor) ? anchor : selected[0];
+  const position = activeKey === undefined ? 0 : rowKeys.indexOf(activeKey) + 1;
+  const active = rows[position - 1] as ThumbRow | undefined;
+  const insertion = placement === "start" ? 0 : placement === "end" || !position ? rows.length
+    : placement === "before" ? position - 1 : position;
+  const changed = draftChanged(draft, pdf.numPages);
+  const canDelete = !saving && selected.length > 0 && selected.length < rows.length;
+
+  const choose = (keys: string[]) => { setPicked(new Set(keys)); setAnchor(keys.at(-1) ?? null); };
+  const change = (pages: DraftPage[]) => onDraft(withPages(draft, pages));
+  const pick = (key: string, e: ReactMouseEvent) => {
+    const next = extendSelection(e, key, rowKeys, new Set(selected), activeKey ?? null);
+    if (next) {
+      setPicked(next);
+      if (!e.shiftKey) setAnchor(key);
+    } else {
+      choose([key]);
+      const row = rows[rowKeys.indexOf(key)];
+      if (!row.source) onSelect(row.page);
+    }
+  };
+  const move = (key: string, to: number) => {
+    const next = saving ? null : movePage(draft.pages, key, to - 1);
+    if (!next) return;
+    change(next);
+    choose([key]);
+    const row = rows[rowKeys.indexOf(key)];
+    if (!row.source) onSelect(row.page);
+  };
+  const remove = () => {
+    if (!canDelete) return;
+    const result = deletePages(draft.pages, new Set(selected));
+    change(result.pages);
+    choose([pageKey(result.next)]);
+  };
+  // Undo selects the pages it brings back, so the reader sees what returned.
+  const step = (back: boolean) => {
+    const next = saving ? draft : stepDraft(draft, back);
+    if (next === draft) return;
+    const before = new Set(rowKeys);
+    const restored = next.pages.map(pageKey).filter(key => !before.has(key));
+    onDraft(next);
+    if (restored.length) choose(restored);
   };
   const save = async () => {
     if (saving || !changed) return;
@@ -157,30 +354,87 @@ function PageOrganizer({ pdf, page, rotation, onSelect, order, onOrder, onSave, 
     }
   };
 
+  // While organizing, these keys edit the draft rather than the reader's highlights and drawings.
+  const shortcut = useRef<(e: KeyboardEvent) => boolean>(null!);
+  shortcut.current = e => {
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    if (mod && !e.altKey && (key === "z" || key === "y")) { step(key === "z" && !e.shiftKey); return true; }
+    if (!mod && !e.altKey && !e.shiftKey && (e.key === "Delete" || e.key === "Backspace")) { remove(); return true; }
+    return false;
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as Element;
+      if (target !== document.body && (!ref.current?.contains(target) || target.closest("input, textarea, select"))) return;
+      if (shortcut.current(e)) { e.preventDefault(); e.stopImmediatePropagation(); }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
+
   return (
-    <aside className="sidebar" aria-label="Reorder pages">
+    <aside ref={ref} className="sidebar sidebar-organizer" aria-label="Organize pages"
+      onDragOver={event => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }}
+      onDrop={event => {
+        if (!event.dataTransfer.files.length) return;
+        event.preventDefault();
+        if (!saving && insertAllowed) void onInsert(Array.from(event.dataTransfer.files), insertion);
+      }}>
       <div className="organize-head">
-        <strong>Reorder pages</strong>
-        <p>Drag a page to its new position, or enter a position below. Save the order as a new PDF.</p>
-        <form className="page-field" onSubmit={e => {
+        <strong>Organize pages</strong>
+        <p>Drag a page to move it. {keys("Ctrl")}-click or Shift-click to select several pages. Save the result as a new PDF.</p>
+        <div className="organize-tools" role="toolbar" aria-label="Page tools">
+          <button className="pill-btn" disabled={saving || !selected.length} title="Rotate left" aria-label="Rotate left"
+            onClick={() => change(rotatePages(draft.pages, new Set(selected), -90))}><Icon name="rotateLeft" size={16} /></button>
+          <button className="pill-btn" disabled={saving || !selected.length} title="Rotate right" aria-label="Rotate right"
+            onClick={() => change(rotatePages(draft.pages, new Set(selected), 90))}><Icon name="rotate" size={16} /></button>
+          <button className="pill-btn" onClick={remove} disabled={!canDelete}
+            aria-label={selected.length > 1 ? `Delete ${selected.length} pages` : "Delete page"} title="Delete (Delete)">
+            <Icon name="trash" size={16} />
+          </button>
+          <span className="organize-tools-gap" />
+          <button className="pill-btn" onClick={() => step(true)} disabled={saving || !draft.undo.length}
+            aria-label="Undo" title={keys("Undo (Ctrl+Z)")}>
+            <Icon name="undo" size={16} />
+          </button>
+          <button className="pill-btn" onClick={() => step(false)} disabled={saving || !draft.redo.length}
+            aria-label="Redo" title={keys("Redo (Ctrl+Shift+Z)")}>
+            <Icon name="redo" size={16} />
+          </button>
+        </div>
+        <div className="organize-insert">
+          <button className="link small" disabled={!insertAllowed || saving} onClick={() => onChooseFile(insertion)}>
+            {importing ? "Inserting…" : "Insert PDF…"}
+          </button>
+          <select aria-label="Insert pages at" value={placement} disabled={!insertAllowed || saving}
+            onChange={event => setPlacement(event.target.value)}>
+            <option value="after">After selected page</option><option value="before">Before selected page</option>
+            <option value="start">Start of document</option><option value="end">End of document</option>
+          </select>
+        </div>
+        {!insertAllowed && <p>Inserting pages requires an unencrypted PDF.</p>}
+        {importError && <p role="alert">{importError}</p>}
+        {active && <form className="page-field" onSubmit={e => {
           e.preventDefault();
-          move(selected, (e.currentTarget.elements.namedItem("position") as HTMLInputElement).valueAsNumber);
+          move(active.key, (e.currentTarget.elements.namedItem("position") as HTMLInputElement).valueAsNumber);
         }}>
-          <label htmlFor="page-position">Move page {selected} to</label>
-          <input key={`${selected}-${position}`} id="page-position" name="position" type="number" required
-            min={1} max={order.length} defaultValue={position} disabled={saving} />
+          <label htmlFor="page-position">Move page {active.page} to</label>
+          <input key={`${active.key}-${position}`} id="page-position" name="position" type="number" required
+            min={1} max={rows.length} defaultValue={position} disabled={saving} />
           <button className="link small" disabled={saving}>Move</button>
-        </form>
+        </form>}
       </div>
       <div className="sidebar-scroll">
-        <Thumbnails pdf={pdf} page={selected} rotation={rotation} onSelect={select} order={order} onMove={saving ? undefined : move} />
+        <Thumbnails pdf={pdf} page={active?.page ?? page} rotation={rotation} onSelect={onSelect}
+          rows={rows} activeKey={activeKey} picks={{ selected: picked, onPick: pick }} onMove={saving ? undefined : move} />
       </div>
       <div className="organize-actions">
-        <button className="btn ghost" onClick={() => onOrder(null)} disabled={saving}>{onOpenCopy ? "Done" : "Cancel"}</button>
-        <button className="btn primary" onClick={save} disabled={!changed || saving}>{saving ? "Saving…" : "Save reordered copy"}</button>
+        <button className="btn ghost" onClick={() => onDraft(null)} disabled={saving}>{onOpenCopy ? "Done" : "Cancel"}</button>
+        <button className="btn primary" onClick={save} disabled={!changed || saving}>{saving ? "Saving…" : "Save organized copy"}</button>
       </div>
       {onOpenCopy && <div className="organize-actions"><button className="link small" onClick={onOpenCopy}>
-        <Icon name="book" size={14} /> Open reordered copy
+        <Icon name="book" size={14} /> Open organized copy
       </button></div>}
     </aside>
   );
@@ -188,8 +442,8 @@ function PageOrganizer({ pdf, page, rotation, onSelect, order, onOrder, onSave, 
 
 type PageMenuTarget = { x: number; y: number; thumbnail: HTMLButtonElement };
 
-function PageExportMenu({ target, count, onExport, onClose }: {
-  target: PageMenuTarget; count: number; onExport: () => void; onClose: () => void;
+function PageMenu({ target, count, all, insertAllowed, onExport, onOrganize, onClose }: {
+  target: PageMenuTarget; count: number; all: boolean; insertAllowed: boolean; onExport: () => void; onOrganize: (action: PageAction) => void; onClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -212,36 +466,74 @@ function PageExportMenu({ target, count, onExport, onClose }: {
     };
   }, [onClose]);
   const dismiss = () => { onClose(); target.thumbnail.focus({ preventScroll: true }); };
+  const run = (action: () => void) => () => { dismiss(); action(); };
   return createPortal(
     <div ref={ref} className="menu page-export-menu" role="menu" aria-label="Page actions" onKeyDown={e => {
       if (e.key === "Escape" || e.key === "Tab") { e.stopPropagation(); dismiss(); }
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      e.preventDefault();
+      const items = [...ref.current!.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+      const at = items.indexOf(document.activeElement as HTMLButtonElement);
+      items[(at + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length]?.focus();
     }}>
-      <button role="menuitem" onClick={() => { dismiss(); onExport(); }}>
+      <button role="menuitem" disabled={!insertAllowed} onClick={run(() => onOrganize("insert"))}><Icon name="plus" size={16} />Insert PDF after selection…</button>
+      <button role="menuitem" onClick={run(() => onOrganize("left"))}><Icon name="rotateLeft" size={16} />Rotate left</button>
+      <button role="menuitem" onClick={run(() => onOrganize("right"))}><Icon name="rotate" size={16} />Rotate right</button>
+      <button role="menuitem" onClick={run(() => onOrganize("delete"))} disabled={all}
+        title={all ? "A PDF needs at least one page." : undefined}>
+        <Icon name="trash" size={16} />{count === 1 ? "Delete page" : `Delete ${count} pages`}
+      </button>
+      <hr />
+      <button role="menuitem" onClick={run(onExport)}>
         <Icon name="download" size={16} />{count === 1 ? "Export this page…" : `Export ${count} selected pages…`}
       </button>
     </div>, document.body);
 }
 
-function Thumbnails({ pdf, page, rotation, onSelect, order, onMove, onExportPages, bookmarkedPages, onToggleBookmark, bookmarkedOnly = false }: ThumbnailProps & {
-  order?: number[];
-  onMove?: (source: number, to: number) => void;
+function Thumbnails({ pdf, page, rotation, onSelect, rows, activeKey, picks, onMove, onExportPages, onOrganize, insertAllowed = false, bookmarkedPages,
+  onToggleBookmark, bookmarkedOnly = false }: ThumbnailProps & {
+  /** The organizer's pages, in their draft order. */
+  rows?: ThumbRow[];
+  activeKey?: string;
+  /** The organizer keeps its own selection. */
+  picks?: { selected: ReadonlySet<string>; onPick: (key: string, e: ReactMouseEvent) => void };
+  onMove?: (key: string, to: number) => void;
   onExportPages?: Props["onExportPages"];
+  insertAllowed?: boolean;
+  onOrganize?: (pages: number[], action: PageAction) => void;
   bookmarkedPages?: Props["bookmarkedPages"];
   onToggleBookmark?: Props["onToggleBookmark"];
   bookmarkedOnly?: boolean;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
   const dragType = `application/x-folio-page-${pdf.loadingTask.docId.toLowerCase()}`;
-  const [dropTarget, setDropTarget] = useState<number | null>(null);
+  const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [sizes, setSizes] = useState<(PageSize | undefined)[] | null>(null);
   const [range, setRange] = useState({ start: 0, end: 12 });
   const pages = useMemo(() => {
-    if (order || !bookmarkedOnly) return order;
+    if (rows) return rows.map(row => row.page);
+    if (!bookmarkedOnly) return undefined;
     return (bookmarkedPages ?? []).filter(n => Number.isInteger(n) && n >= 1 && n <= pdf.numPages);
-  }, [order, bookmarkedOnly, bookmarkedPages, pdf.numPages]);
+  }, [rows, bookmarkedOnly, bookmarkedPages, pdf.numPages]);
+  const extra = useMemo(() => [...new Set(rows?.flatMap(row => row.source ? [row.source.pdf] : []))], [rows]);
+  const sourceKey = extra.map(source => source.loadingTask.docId).sort().join(",");
+  const catalog = useMemo(() => {
+    const docs = [pdf, ...extra];
+    const offsets = new Map<PDFDocumentProxy, number>();
+    let numPages = 0;
+    for (const doc of docs) { offsets.set(doc, numPages); numPages += doc.numPages; }
+    return { offsets, numPages, getPage(number: number) {
+      const doc = docs.find(doc => number <= offsets.get(doc)! + doc.numPages)!;
+      return doc.getPage(number - offsets.get(doc)!);
+    } };
+  }, [pdf, sourceKey]);
+  const catalogPages = useMemo(() => rows?.map(row => catalog.offsets.get(row.source?.pdf ?? pdf)! + row.page) ?? pages,
+    [catalog, pdf, rows, pages]);
   const count = pages?.length ?? pdf.numPages;
-  const [picked, setPicked] = useState<Set<number> | null>(null);
-  const anchor = useRef<number | null>(null);
+  const rowKeys = useMemo(() => rows ? rows.map(row => row.key) : Array.from({ length: count }, (_, i) => String(pages?.[i] ?? i + 1)),
+    [rows, pages, count]);
+  const [picked, setPicked] = useState<Set<string> | null>(null);
+  const anchor = useRef<string | null>(null);
   const [menu, setMenu] = useState<PageMenuTarget | null>(null);
   useLayoutEffect(() => {
     setPicked(null);
@@ -249,59 +541,56 @@ function Thumbnails({ pdf, page, rotation, onSelect, order, onMove, onExportPage
     anchor.current = null;
   }, [bookmarkedOnly]);
   const selected = useMemo(() => {
-    const selection = picked ?? new Set([page]);
-    return bookmarkedOnly && pages ? new Set(pages.filter(n => selection.has(n))) : selection;
-  }, [picked, page, pages, bookmarkedOnly]);
-  const select = (n: number, e: ReactMouseEvent) => {
-    if (!onExportPages) { onSelect(n); return; }
-    const toggle = IS_MAC ? e.metaKey : e.ctrlKey;
-    if (e.shiftKey) {
-      const base = anchor.current ?? page;
-      const start = pages && !pages.includes(base) ? n : base;
-      const first = Math.min(start, n), last = Math.max(start, n);
-      const next = toggle ? new Set(selected) : new Set<number>();
-      if (pages) {
-        for (const i of pages) if (i >= first && i <= last) next.add(i);
-      } else {
-        for (let i = first; i <= last; i++) next.add(i);
-      }
+    if (picks) return picks.selected;
+    const selection = picked ?? new Set([String(page)]);
+    return bookmarkedOnly ? new Set(rowKeys.filter(key => selection.has(key))) : selection;
+  }, [picks, picked, page, rowKeys, bookmarkedOnly]);
+  const select = (key: string, e: ReactMouseEvent) => {
+    if (picks) { picks.onPick(key, e); return; }
+    if (!onExportPages) { onSelect(Number(key)); return; }
+    const next = extendSelection(e, key, rowKeys, selected, anchor.current ?? String(page));
+    if (next) {
       setPicked(next);
-    } else if (toggle) {
-      const next = new Set(selected);
-      if (next.has(n)) next.delete(n); else next.add(n);
-      setPicked(next);
-      anchor.current = n;
+      if (!e.shiftKey) anchor.current = key;
     } else {
       setPicked(null);
       anchor.current = null;
-      onSelect(n);
+      onSelect(Number(key));
     }
   };
   const openMenu = (thumbnail: HTMLButtonElement, x: number, y: number) => {
-    const n = Number(thumbnail.dataset.page);
-    if (selected.has(n)) setPicked(selected);
-    else { setPicked(new Set([n])); anchor.current = n; }
+    const key = thumbnail.dataset.key!;
+    if (selected.has(key)) setPicked(new Set(selected));
+    else { setPicked(new Set([key])); anchor.current = key; }
     setMenu({ x, y, thumbnail });
   };
+  const menuPages = () => [...selected].map(Number).sort((a, b) => a - b);
   const rangeRef = useRef(range);
   rangeRef.current = range;
-  const pagesRef = useRef(pages);
-  pagesRef.current = pages;
+  const pagesRef = useRef(catalogPages);
+  pagesRef.current = catalogPages;
   const loaderRef = useRef<ReturnType<typeof loadPageSizes> | null>(null);
   // Filtering or reordering changes which page belongs in a row, but keeps the scale of the full document.
-  const layout = useMemo(() => thumbLayout(sizes, pdf.numPages, rotation, pages), [sizes, pdf, rotation, pages]);
+  const layout = useMemo(() => {
+    if (!rows) return thumbLayout(sizes, pdf.numPages, rotation, pages);
+    const rowSizes = rows.map((row, i) => {
+      const size = sizes?.[catalogPages![i] - 1];
+      return size && (row.rotation ?? 0) % 180 ? { width: size.height, height: size.width } : size;
+    });
+    return thumbLayout(rowSizes, rows.length, rotation);
+  }, [sizes, pdf, rotation, pages, rows, catalogPages]);
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
-  const activeIndex = pages ? Math.max(0, pages.indexOf(page)) : page - 1;
-  const thumbPage = (target: EventTarget) => Number((target as Element).closest<HTMLElement>(".thumb")?.dataset.page);
+  const activeIndex = rows ? Math.max(0, rowKeys.indexOf(activeKey!)) : pages ? Math.max(0, pages.indexOf(page)) : page - 1;
+  const thumbKey = (target: EventTarget) => (target as Element).closest<HTMLElement>(".thumb")?.dataset.key;
 
   // Every page's own size, so a drawing sheet or a landscape page isn't squeezed into page 1's shape.
   // Sizes arrive a few at a time, visible rows first, and are applied once per frame.
   useEffect(() => {
     setSizes(null);
-    const known: (PageSize | undefined)[] = new Array(pdf.numPages);
+    const known: (PageSize | undefined)[] = new Array(catalog.numPages);
     let frame = 0;
-    const loader = loadPageSizes(pdf, (index, size) => {
+    const loader = loadPageSizes(catalog, (index, size) => {
       known[index] = size;
       if (!frame) frame = requestAnimationFrame(() => {
         frame = 0;
@@ -315,11 +604,11 @@ function Thumbnails({ pdf, page, rotation, onSelect, order, onMove, onExportPage
       cancelAnimationFrame(frame);
       if (loaderRef.current === loader) loaderRef.current = null;
     };
-  }, [pdf]);
+  }, [catalog]);
 
   useEffect(() => {
-    loaderRef.current?.prioritize(range.start, range.end, pages);
-  }, [range, pages]);
+    loaderRef.current?.prioritize(range.start, range.end, catalogPages);
+  }, [range, catalogPages]);
 
   // As sizes arrive, rows above the viewport change height. Keep the row at the top of the list where it was
   // so the thumbnails don't drift while the reader looks at them.
@@ -392,26 +681,26 @@ function Thumbnails({ pdf, page, rotation, onSelect, order, onMove, onExportPage
       }}
       onDragStart={e => {
         if (!onMove) return;
-        const source = thumbPage(e.target);
+        const source = thumbKey(e.target);
         if (!source) return;
         // The virtual list may unmount the source before dragend. Keep this drag out of the file opener.
         e.stopPropagation();
         e.dataTransfer.clearData();
         e.dataTransfer.effectAllowed = "move";
-        e.dataTransfer.setData(dragType, String(source));
+        e.dataTransfer.setData(dragType, source);
       }}
       onDragOver={e => {
         if (!onMove || !e.dataTransfer.types.includes(dragType)) return;
         e.preventDefault();
         e.dataTransfer.dropEffect = "move";
-        setDropTarget(thumbPage(e.target) || null);
+        setDropTarget(thumbKey(e.target) ?? null);
       }}
       onDragLeave={e => { if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setDropTarget(null); }}
       onDrop={e => {
-        if (!onMove || !order || !e.dataTransfer.types.includes(dragType)) return;
+        if (!onMove || !e.dataTransfer.types.includes(dragType)) return;
         e.preventDefault();
-        const target = thumbPage(e.target);
-        if (target) onMove(Number(e.dataTransfer.getData(dragType)), order.indexOf(target) + 1);
+        const target = thumbKey(e.target);
+        if (target) onMove(e.dataTransfer.getData(dragType), rowKeys.indexOf(target) + 1);
         setDropTarget(null);
       }}
       onDragEnd={() => setDropTarget(null)}>
@@ -423,14 +712,17 @@ function Thumbnails({ pdf, page, rotation, onSelect, order, onMove, onExportPage
       {Array.from({ length: Math.max(0, end - range.start) }, (_, i) => {
         const index = range.start + i;
         const n = pages?.[index] ?? index + 1;
-        return <Thumb key={`${n}-${rotation}`} pdf={pdf} n={n} size={layout.frames[index]} rotation={rotation} active={page === n}
-          selected={onExportPages ? selected.has(n) : undefined} showSelection={picked !== null || !!menu}
+        const key = rowKeys[index];
+        return <Thumb key={`${key}-${rotation}`} pdf={rows?.[index].source?.pdf ?? pdf} sourceName={rows?.[index].source?.name} n={n} rowKey={key} size={layout.frames[index]} rotation={rotation + (rows?.[index].rotation ?? 0)}
+          active={rows ? key === activeKey : page === n}
+          selected={onExportPages || picks ? selected.has(key) : undefined} showSelection={!!picks || picked !== null || !!menu}
           bookmarked={bookmarkedPages?.includes(n)} onToggleBookmark={onToggleBookmark}
-          position={order ? index + 1 : undefined} draggable={!!onMove} dropTarget={dropTarget === n} onSelect={select} />;
+          position={rows ? index + 1 : undefined} draggable={!!onMove} dropTarget={dropTarget === key} onSelect={select} />;
       })}
       <div aria-hidden="true" style={{ height: Math.max(0, total - (layout.tops[end] ?? total)), flexShrink: 0 }} />
-      {menu && selected.size > 0 && onExportPages && <PageExportMenu target={menu} count={selected.size}
-        onClose={() => setMenu(null)} onExport={() => void onExportPages([...selected].sort((a, b) => a - b))} />}
+      {menu && selected.size > 0 && onExportPages && onOrganize && <PageMenu target={menu} count={selected.size} insertAllowed={insertAllowed}
+        all={selected.size >= pdf.numPages} onClose={() => setMenu(null)}
+        onExport={() => void onExportPages(menuPages())} onOrganize={action => onOrganize(menuPages(), action)} />}
     </div>
   );
 }
@@ -438,6 +730,8 @@ function Thumbnails({ pdf, page, rotation, onSelect, order, onMove, onExportPage
 const Thumb = memo(function Thumb({
   pdf,
   n,
+  rowKey,
+  sourceName,
   size,
   rotation,
   active,
@@ -452,6 +746,8 @@ const Thumb = memo(function Thumb({
 }: {
   pdf: PDFDocumentProxy;
   n: number;
+  rowKey: string;
+  sourceName?: string;
   size: { width: number; height: number };
   rotation: number;
   active: boolean;
@@ -460,7 +756,7 @@ const Thumb = memo(function Thumb({
   position?: number;
   draggable: boolean;
   dropTarget: boolean;
-  onSelect: (n: number, e: ReactMouseEvent) => void;
+  onSelect: (key: string, e: ReactMouseEvent) => void;
   bookmarked?: boolean;
   onToggleBookmark?: Props["onToggleBookmark"];
 }) {
@@ -493,19 +789,21 @@ const Thumb = memo(function Thumb({
 
   return (
     <div className="thumb-row" style={{ height: size.height + THUMB_ROW_EXTRA }}>
-      <button ref={ref} id={id} data-page={n} draggable={draggable} className={`thumb ${(showSelection ? selected : active) ? "on" : ""} ${dropTarget ? "drop-target" : ""}`}
-        onClick={e => onSelect(n, e)} aria-current={active ? "page" : undefined} aria-pressed={selected} aria-haspopup={selected !== undefined ? "menu" : undefined}
-        aria-label={position ? `Page ${n}, position ${position}` : `Page ${n}`}>
+      <button ref={ref} id={id} data-page={n} data-key={rowKey} draggable={draggable}
+        className={`thumb ${(showSelection ? selected : active) ? "on" : ""} ${dropTarget ? "drop-target" : ""}`}
+        onClick={e => onSelect(rowKey, e)} aria-current={active ? "page" : undefined} aria-pressed={selected}
+        aria-haspopup={selected !== undefined && !position ? "menu" : undefined}
+        aria-label={position ? `Page ${n}${sourceName ? " from " + sourceName : ""}, position ${position}` : `Page ${n}`}>
         <span className="thumb-frame" style={{ width: size.width, height: size.height, flexShrink: 0 }}>
           <canvas ref={canvasRef} style={{ opacity: ready ? 1 : 0 }} />
           {showSelection && selected && <span className="thumb-check"><Icon name="check" size={13} /></span>}
         </span>
-        {position && <span className="thumb-num">{position} · Page {n}</span>}
+        {position && <span className="thumb-num">{position} · Page {n}{sourceName && ` · ${sourceName}`}</span>}
       </button>
       {onToggleBookmark && <div className="thumb-caption">
         <label className="thumb-num" htmlFor={id} onClick={e => {
           if (e.ctrlKey || e.metaKey || e.shiftKey) {
-            e.preventDefault(); ref.current?.focus({ preventScroll: true }); onSelect(n, e);
+            e.preventDefault(); ref.current?.focus({ preventScroll: true }); onSelect(rowKey, e);
           }
         }}>{n}</label>
         <button type="button" className="thumb-bookmark" disabled={bookmarked === undefined}

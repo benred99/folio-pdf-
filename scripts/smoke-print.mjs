@@ -7,7 +7,7 @@ import { electronPath } from "./electron-path.mjs";
 import { readerPage } from "./reader-page.mjs";
 const root = path.resolve(import.meta.dirname, "..");
 const shots = path.join(root, "release", "smoke-print"); mkdirSync(shots, { recursive: true });
-const env = { ...process.env, FOLIO_TEST_USER_DATA: mkdtempSync(path.join(tmpdir(), "folio-print-test-")), FOLIO_TEST_HIDDEN: "1" };
+const env = { ...process.env, FOLIO_TEST_USER_DATA: mkdtempSync(path.join(tmpdir(), "folio-print-test-")), FOLIO_TEST_HIDDEN: "1", FOLIO_TEST_REGION: "DE" };
 delete env.ELECTRON_RUN_AS_NODE;
 const app = await electron.launch({ executablePath: electronPath(env), args: [root, "--mute-audio"], env, timeout: 60000 });
 try {
@@ -26,14 +26,42 @@ try {
   });
   const page = readerPage(await app.firstWindow());
   const errors = []; page.on("pageerror", error => errors.push(String(error)));
+  const printMenu = () => app.evaluate(({ Menu }) => {
+    const item = Menu.getApplicationMenu()?.getMenuItemById("file-print");
+    return item ? { label: item.label, accelerator: item.accelerator, enabled: item.enabled } : null;
+  });
+  if (process.platform === "darwin") {
+    await page.getByRole("button", { name: /Try a sample/ }).waitFor({ timeout: 30000 });
+    assert.deepEqual(await printMenu(), { label: "Print…", accelerator: "CommandOrControl+P", enabled: false });
+  }
   await page.getByRole("button", { name: /Try a sample/ }).click();
   await page.locator(".textLayer span:not(.markedContent)").first().waitFor({ timeout: 30000 });
-  await page.keyboard.press("ControlOrMeta+p");
+  if (process.platform === "darwin") {
+    assert.equal((await printMenu())?.enabled, true);
+    await page.keyboard.press("ControlOrMeta+,");
+    await page.getByRole("dialog", { name: "Settings" }).waitFor();
+    await app.evaluate(({ Menu }) => Menu.getApplicationMenu().getMenuItemById("file-print").click());
+    await page.waitForTimeout(200);
+    assert.equal(await page.getByRole("dialog", { name: "Print", exact: true }).count(), 0);
+    await page.keyboard.press("Escape");
+    await page.getByRole("dialog", { name: "Settings" }).waitFor({ state: "hidden" });
+    await app.evaluate(({ Menu }) => Menu.getApplicationMenu().getMenuItemById("file-print").click());
+  } else {
+    await page.keyboard.press("ControlOrMeta+p");
+  }
   await page.getByRole("dialog", { name: "Print", exact: true }).waitFor();
   await page.getByRole("tab", { name: "Advanced" }).click();
   await page.getByRole("img", { name: "Preview of sheet 1" }).waitFor();
   await page.getByRole("dialog", { name: "Print", exact: true }).screenshot({ path: path.join(shots, "print-size.png") });
   await page.getByText("Paper and quality", { exact: true }).click();
+  const paper = page.getByRole("combobox", { name: "Paper size", exact: true });
+  assert.equal(await paper.inputValue(), "A4");
+  await paper.selectOption("Letter");
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.keyboard.press("ControlOrMeta+p");
+  await page.getByRole("tab", { name: "Advanced" }).click();
+  await page.getByText("Paper and quality", { exact: true }).click();
+  assert.equal(await paper.inputValue(), "Letter", "The selected paper should survive reopening the dialog");
   await page.getByText("Printer and copies", { exact: true }).click();
   await page.getByLabel("Pages to print", { exact: true }).selectOption("range");
   await page.getByRole("textbox", { name: "Page range" }).fill("0");
