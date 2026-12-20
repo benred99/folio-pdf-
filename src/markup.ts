@@ -3,6 +3,7 @@
 // editors whenever the document is opened again.
 import { AnnotationEditorParamsType, AnnotationEditorType } from "pdfjs-dist";
 import type { EventBus, PDFViewer } from "./viewer";
+import { inkHitTest, keepStrokes, type InkPaths, type Point } from "./inkEraser";
 import type { PDFDocumentProxy } from "./pdf";
 import { getNotes, saveNotes, type DocNotes, type StoredMark } from "./recent";
 
@@ -26,12 +27,33 @@ interface Editor {
   getRectInCurrentCoords(rect: number[], pageHeight: number): number[];
   fixAndSetPosition(): void;
   isEmpty(): boolean;
-  serialize(isForCopying?: boolean): Record<string, unknown> | null;
+  serialize(isForCopying?: boolean, context?: object): Record<string, unknown> | null;
   remove(): void;
   constructor: { _type?: string };
   __folioMark?: string;
+  __folioGeneration?: number;
   __folioText?: string;
   __folioShape?: Mark["shape"];
+  __folioFilled?: boolean;
+}
+interface InkEditor extends Editor {
+  pageTranslation: [number, number];
+  constructor: {
+    _type: "ink";
+    _INNER_MARGIN: number;
+    deserializeDraw(x: number, y: number, width: number, height: number, margin: number, data: object): object;
+  };
+  _drawOutlines: object;
+  _drawId: number;
+  _drawingOptions: {
+    stroke: string;
+    fill: string;
+    updateProperty(name: string, value: string): void;
+    toSVGProperties(): object;
+  };
+  parent: { drawLayer: { updateProperties(id: number, properties: object): void } } | null;
+  onScaleChanging(): void;
+  rotate(): void;
 }
 interface EditorLayer {
   div: HTMLElement;
@@ -39,7 +61,11 @@ interface EditorLayer {
   add(editor: Editor): void;
 }
 interface UIManager {
+  addCommands(command: { cmd(): void; undo(): void; mustExec: boolean }): void;
+  rebuild(editor: Editor): void;
   getMode(): number;
+  readonly hasSelection: boolean;
+  endCurrentEditing(): void;
   unselectAll(): void;
   getEditors(pageIndex: number): Iterable<Editor>;
   getEditor(id: string): Editor | undefined;
@@ -54,6 +80,35 @@ const toHex = (color: unknown) =>
 
 const newId = () => crypto.randomUUID();
 
+// PDF ink has no interior color. pdf.js writes a closed vector contour as an ordinary PDF stamp
+// through its drawn-signature writer. One stamp per solid shape preserves stacking order and notes.
+function solidShape(data: Record<string, unknown>) {
+  const { paths, ...rest } = data;
+  return { ...rest, annotationType: AnnotationEditorType.SIGNATURE, isSignature: true, areContours: true,
+    thickness: 0, lines: (paths as InkPaths).lines };
+}
+
+function paintFill(editor: InkEditor) {
+  const options = editor._drawingOptions;
+  if (options.fill === options.stroke) return;
+  options.updateProperty("fill", options.stroke);
+  editor.parent?.drawLayer.updateProperties(editor._drawId, options.toSVGProperties());
+}
+
+function setShape(editor: Editor, shape: Mark["shape"], filled?: boolean) {
+  editor.__folioShape = shape;
+  if (!filled || (shape !== "Rectangle" && shape !== "Oval")) return;
+  editor.__folioFilled = true;
+  paintFill(editor as InkEditor);
+  // AnnotationStorage passes a serialization context for save and print. Folio's own records
+  // need the editable ink geometry instead, including the samples used to recreate the editor.
+  const serialize = editor.serialize.bind(editor);
+  editor.serialize = (copy, context) => {
+    const data = serialize(copy, context);
+    return data?.paths && context && !copy ? solidShape(data) : data;
+  };
+}
+
 export interface MarkupState {
   marks: Mark[];
   note: string;
@@ -66,6 +121,7 @@ export class MarkupController {
   #ui: UIManager | null = null;
   #docId: string | null = null;
   #generation = 0;
+  #storageGeneration = 0;
   #persist = false;
   #note = "";
   #bookmarkedPages: number[] | null = null;
@@ -75,6 +131,7 @@ export class MarkupController {
   #known = new Map<string, Mark>();
   #restoring = new Set<number>();
   #selectionText = "";
+  #penWidth = 1;
   #syncTimer = 0;
   #saveTimer = 0;
   #listener: (state: MarkupState) => void;
@@ -110,23 +167,54 @@ export class MarkupController {
     for (const name of ["editingstateschanged", "annotationeditormodechanged", "editingaction"]) {
       bus.on(name, () => this.scheduleSync());
     }
+    bus.on("annotationeditormodechanged", ({ mode }: { mode: number }) => {
+      if (mode === AnnotationEditorType.INK) this.#applyPenWidth();
+    });
   }
 
   get state(): MarkupState {
     return { marks: this.#sorted(), note: this.#note, bookmarkedPages: this.#bookmarkedPages };
   }
 
+  stampRects(pageIndex: number): number[][] {
+    if (!this.#ui) return [];
+    return Array.from(this.#ui.getEditors(pageIndex))
+      .filter(editor => editor.constructor._type === "stamp" && !editor.deleted && !editor.isEmpty())
+      .map(editor => editor.getPDFRect());
+  }
+
   clearEditorSelection() {
     this.#ui?.unselectAll();
   }
 
+  get penWidth() { return this.#penWidth; }
+
+  setPenWidth(width: number) {
+    // PDF.js groups consecutive strokes. Finish that group before changing the next stroke's width.
+    this.#ui?.endCurrentEditing();
+    this.clearEditorSelection();
+    this.#penWidth = width;
+    this.#applyPenWidth();
+  }
+
+  #applyPenWidth() {
+    if (this.#ui && !this.#ui.hasSelection) {
+      this.#bus.dispatch("switchannotationeditorparams", { source: this, type: AnnotationEditorParamsType.INK_THICKNESS, value: this.#penWidth });
+    }
+  }
+
   /** Loads saved markup for a newly opened document. Password-protected documents aren't persisted. */
   async load(docId: string, persist: boolean, reading?: Pick<MarkupState, "note" | "bookmarkedPages">) {
+    const readingGeneration = this.#storageGeneration;
     this.unload();
     const generation = this.#generation;
     this.#docId = docId;
-    const saved = persist ? await getNotes(docId) : undefined;
+    const record = persist ? await getNotes(docId) : undefined;
     if (generation !== this.#generation) return;
+    const cleared = record && record.generation < this.#storageGeneration;
+    if (cleared || (record && readingGeneration < record.generation)) reading = undefined;
+    const saved = cleared ? undefined : record?.value;
+    if (record) this.#storageGeneration = Math.max(this.#storageGeneration, record.generation);
     this.#persist = persist;
     this.#note = reading?.note ?? saved?.note ?? "";
     this.#bookmarkedPages = reading?.bookmarkedPages ?? saved?.bookmarkedPages ?? [];
@@ -138,8 +226,8 @@ export class MarkupController {
     }
     this.#emit();
     if (reading) this.#scheduleSave();
-    // Pages that rendered before the saved data arrived.
-    for (const page of [...this.#pending.keys()]) if (this.#ui?.getLayer(page)) void this.#restorePage(page);
+    // Finish restoring visible pages before an export collects the marks still pending on other pages.
+    await Promise.allSettled(Array.from(this.#pending.keys(), page => this.#restorePage(page)));
   }
 
   unload() {
@@ -160,6 +248,22 @@ export class MarkupController {
     this.#known.clear();
     this.#note = "";
     this.#bookmarkedPages = null;
+    this.#emit();
+  }
+
+  clearSaved(generation: number) {
+    if (generation <= this.#storageGeneration) return;
+    this.#storageGeneration = generation;
+    if (!this.#persist) return;
+    this.#generation++;
+    this.quickHighlighting = false;
+    window.clearTimeout(this.#saveTimer);
+    this.#restoring.clear();
+    this.#pending.clear();
+    this.#known.clear();
+    this.#note = "";
+    this.#bookmarkedPages = [];
+    for (const editor of this.#liveEditors()) editor.remove();
     this.#emit();
   }
 
@@ -185,8 +289,9 @@ export class MarkupController {
           continue;
         }
         editor.__folioMark = mark.id;
+        editor.__folioGeneration = this.#storageGeneration;
         if (mark.type === "highlight") editor.__folioText = mark.text;
-        editor.__folioShape = mark.shape;
+        setShape(editor, mark.shape, mark.filled);
         if (textBox) editor.isClone = true;
         layer.add(editor);
         // An empty editor would be thrown away by pdf.js (and its mark with it) at the next tool change.
@@ -246,13 +351,58 @@ export class MarkupController {
     return editors;
   }
 
-  async addShape(page: number, shape: NonNullable<Mark["shape"]>, data: Record<string, unknown>) {
+  finishDrawing() {
+    this.#ui?.endCurrentEditing();
+    this.clearEditorSelection();
+  }
+
+  eraseInk(page: number, trail: Point[], radius: number, changed: () => void) {
+    const ui = this.#ui;
+    if (!ui) return;
+    this.finishDrawing();
+    const hit = inkHitTest(trail, radius);
+    const edits: { cmd(): void; undo(): void }[] = [];
+    for (const editor of ui.getEditors(page)) {
+      if (editor.constructor._type !== "ink" || editor.__folioShape || editor.annotationElementId
+        || editor.deleted || editor.isEmpty()) continue;
+      const data = editor.serialize(false);
+      if (!data?.paths) continue;
+      const original = data.paths as InkPaths;
+      const paths = keepStrokes(original, line => hit(line, Number(data.thickness)));
+      if (paths.lines.length === original.lines.length) continue;
+      if (!paths.lines.length) {
+        edits.push({ cmd: () => editor.remove(), undo: () => ui.rebuild(editor) });
+        continue;
+      }
+      // Keep the same editor so notes, prior undo steps and the order of overlapping drawings
+      // survive. Recalculate its bounds from the remaining curves at the current zoom.
+      const ink = editor as InkEditor;
+      const before = ink._drawOutlines;
+      const after = ink.constructor.deserializeDraw(...ink.pageTranslation, ...ink.pageDimensions,
+        ink.constructor._INNER_MARGIN, { ...data, paths });
+      const replace = (outline: object) => {
+        ink._drawOutlines = outline;
+        ink.onScaleChanging();
+        if (ink.parent) ink.rotate();
+      };
+      edits.push({ cmd: () => replace(after), undo: () => replace(before) });
+    }
+    if (!edits.length) return;
+    const apply = (key: "cmd" | "undo") => {
+      for (const edit of edits) edit[key]();
+      this.sync();
+      changed();
+    };
+    ui.addCommands({ cmd: () => apply("cmd"), undo: () => apply("undo"), mustExec: true });
+  }
+
+  async addShape(page: number, shape: NonNullable<Mark["shape"]>, data: Record<string, unknown>, filled: boolean) {
     const layer = this.#ui?.getLayer(page);
     if (!layer) throw new Error("The page is not ready.");
     const editor = await layer.deserialize(data);
     if (this.#ui?.getLayer(page) !== layer) return;
     if (!editor) throw new Error("The drawing could not be created.");
-    editor.__folioShape = shape;
+    setShape(editor, shape, filled);
     layer.add(editor);
     this.sync();
   }
@@ -269,6 +419,12 @@ export class MarkupController {
     const fresh: string[] = [];
     const live = new Map<string, Mark>();
     for (const editor of this.#liveEditors()) {
+      // pdf.js can reattach a removed editor through its Undo history.
+      if (this.#persist && editor.__folioGeneration !== undefined && editor.__folioGeneration < this.#storageGeneration) {
+        editor.remove();
+        continue;
+      }
+      editor.__folioGeneration = this.#storageGeneration;
       if (editor.isEmpty()) {
         // A saved mark whose editor reads empty (a text box cleared but not yet committed) keeps its record until
         // the edit is committed. Removing a mark removes its editor, so deletes still work.
@@ -284,6 +440,7 @@ export class MarkupController {
         fresh.push(editor.__folioMark);
         if (data.quadPoints) editor.__folioText = this.#selectionText;
       }
+      if (editor.__folioFilled) paintFill(editor as InkEditor);
       const previous = this.#known.get(editor.__folioMark);
       const type = SAVED_TYPES[editor.constructor._type!];
       const comment = editor.comment;
@@ -293,6 +450,7 @@ export class MarkupController {
         id: editor.__folioMark,
         type,
         ...(editor.__folioShape && { shape: editor.__folioShape }),
+        ...(editor.__folioFilled && { filled: true }),
         page: editor.pageIndex,
         text,
         note: comment && !comment.deleted ? comment.text ?? "" : previous?.note ?? "",
@@ -339,7 +497,7 @@ export class MarkupController {
     if (!this.#persist || !this.#docId) return;
     const notes: DocNotes = { id: this.#docId, note: this.#note, marks: [...this.#known.values()],
       bookmarkedPages: this.#bookmarkedPages ?? [], updatedAt: Date.now() };
-    return saveNotes(notes);
+    return saveNotes(notes, this.#storageGeneration);
   }
 
   /**
@@ -358,7 +516,7 @@ export class MarkupController {
         const top = (mark.data.rect as number[] | undefined)?.[3];
         // The pop-up pdf.js gives an editor's comment (see AnnotationEditor.addComment).
         if (mark.note && top !== undefined) data.popup = { contents: mark.note, deleted: false, rect: [pageRight + 1, top - 100, pageRight + 181, top] };
-        marks.push(data);
+        marks.push(mark.filled ? solidShape(data) : data);
       }
     }
     return marks;

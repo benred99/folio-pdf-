@@ -125,6 +125,7 @@ const SHORTCUTS: [string, string][] = [
   ["Next tab", "Control Tab"],
   ["Previous tab", "Control Shift Tab"],
   ["Open from URL", "Ctrl Shift O"],
+  ["Back / forward through links", "Alt ← / Alt →"],
   ["Highlight selection or enter Highlight mode", "H"],
   ["Write a note on the selection", "N"],
   ["Remove a clicked highlight", "Delete"],
@@ -138,6 +139,8 @@ const SHORTCUTS: [string, string][] = [
   ["Draw", "D"],
   ["Add text", "T"],
   ["Rotate pages", "R"],
+  ["In Organize pages: delete the selected pages", "Delete / Backspace"],
+  ["In Organize pages: undo / redo", "Ctrl Z / Ctrl Shift Z"],
   ["Two-page view", "2"],
   ["Focus mode", "F"],
   ["First / last page", "Home / End"],
@@ -239,6 +242,22 @@ export function PasswordDialog({
           </button>
         </div>
       </form>
+    </Modal>
+  );
+}
+
+/** Asks before an attached file that could run goes to the save dialog, which may show only part of a long name. The whole name shows here. */
+export function SaveProgramDialog({ name, onSave, onCancel }: { name: string; onSave: () => void; onCancel: () => void }) {
+  return (
+    <Modal title="Save this attached file?" onClose={onCancel}>
+      <div className="password-form">
+        <p className="save-program-name">{name}</p>
+        <p>Opening this kind of file can run or install something on your computer. Save it only if you trust where this PDF came from.</p>
+        <div className="form-actions">
+          <button className="btn ghost" autoFocus onClick={onCancel}>Cancel</button>
+          <button className="btn primary" onClick={onSave}>Save</button>
+        </div>
+      </div>
     </Modal>
   );
 }

@@ -5,6 +5,10 @@ import type { PDFDocumentProxy } from "./pdf";
 import type { EventBus, PDFViewer } from "./viewer";
 import type { Change, EditorReply, EditorRequest, EditTarget } from "./contentEditor.worker";
 import type { PdfChange } from "./versionHistory";
+import { ImagePlacement, type ImageDraft } from "./ImagePlacement";
+import { hasHangul, koreanLabels, needsKoreanLabel } from "./koreanEditing";
+import { isCentered, lineMiddle } from "./linePlacement";
+import { isArabicText, isUnreadableText, unsupportedDirection, RIGHT_TO_LEFT_MESSAGE, UNREADABLE_MESSAGE } from "./textDirection";
 
 export interface ContentEditorHandle { finish: () => Promise<boolean>; deselect: () => boolean }
 interface Surface { page: number; host: HTMLDivElement; viewport: PageViewport }
@@ -49,7 +53,9 @@ function paperColor(surface: Surface, target: EditTarget) {
   return 'rgb(' + [r,g,b].join(" ") + ')';
 }
 
-function inputStyle(t: EditTarget, v: PageViewport, paper: string): CSSProperties {
+const UNREADABLE_LABEL = "Unreadable text";
+
+function inputStyle(t: EditTarget, v: PageViewport, paper: string, keepLineVisible: boolean) {
   const s = t.style!, [x,y] = s.origin;
   const [ox,oy] = v.convertToViewportPoint(x,y);
   const [ex,ey] = v.convertToViewportPoint(x+s.axis[0], y+s.axis[1]);
@@ -57,15 +63,25 @@ function inputStyle(t: EditTarget, v: PageViewport, paper: string): CSSPropertie
   const size = Math.max(1, Math.hypot(ux-ox,uy-oy));
   const angle = Math.atan2(ey-oy,ex-ox), box = rectangle(t,v);
   const width = Math.abs(Math.cos(angle))*box.width + Math.abs(Math.sin(angle))*box.height;
-  return { left: ox, top: oy, minWidth: Math.max(width+4, size), fontSize: size,
+  const centered = isCentered(t);
+  const [px,py] = centered ? lineMiddle(t) : s.anchor ?? s.origin;
+  const anchor = v.convertToViewportPoint(px, py);
+  const across = centered ? "-50%" : s.anchor ? "-100%" : "0";
+  // The page clips its editing layer. Flip the field above the baseline near the edge, even on a rotated page.
+  const belowX = anchor[0] - Math.sin(angle) * size * 1.75;
+  const belowY = anchor[1] + Math.cos(angle) * size * 1.75;
+  const fitsBelow = belowX >= 0 && belowX <= v.width && belowY >= 0 && belowY <= v.height;
+  const drop = keepLineVisible ? (fitsBelow ? 0.5 : -2.25) : -0.88;
+  return { left: anchor[0], top: anchor[1], minWidth: Math.max(width+4, size), fontSize: size,
     fontFamily: s.flags & 1 ? "monospace" : s.flags & 2 ? "serif" : "sans-serif",
-    fontWeight: s.bold ? 700 : 400, fontStyle: s.flags & 64 ? "italic" : "normal", color: s.color, background: paper,
-    transform: 'rotate(' + angle + 'rad) translateY(-0.88em)' };
+    fontWeight: s.bold ? 700 : 400, fontStyle: s.flags & 64 ? "italic" : "normal", color: s.color, background: paper, textAlign: centered ? "center" : undefined,
+    transform: `rotate(${angle}rad) translate(${across}, ${drop}em)` } satisfies CSSProperties;
 }
 
-export function ContentEditor({ ref, nextSelection, pdf, viewer, bus, snapshot, apply, onDirty }: {
+export function ContentEditor({ ref, nextSelection, pdf, viewer, bus, snapshot, apply, onDirty, imageDraft, setImageDraft }: {
   ref: Ref<ContentEditorHandle>; pdf: PDFDocumentProxy; viewer: PDFViewer; bus: EventBus;
   nextSelection: RefObject<NextSelection | null>;
+  imageDraft: ImageDraft | null; setImageDraft: (draft: ImageDraft | null) => void;
   snapshot: () => Promise<Uint8Array>; apply: (bytes: Uint8Array, change: PdfChange) => Promise<boolean>; onDirty: (dirty: boolean) => void;
 }) {
   const [surfaces, setSurfaces] = useState<Surface[]>([]);
@@ -80,10 +96,14 @@ export function ContentEditor({ ref, nextSelection, pdf, viewer, bus, snapshot, 
   const worker = useRef<Worker | null>(null);
   const waiter = useRef<{ resolve: (data: Uint8Array) => void; reject: (reason: Error) => void } | null>(null);
   const pending = useRef<Promise<boolean> | null>(null);
+  const draftRef = useRef(imageDraft);
+  draftRef.current = imageDraft;
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
-  const modified = selected?.target.kind === "text" && value !== selected.target.label;
-  useEffect(() => { onDirty(!!modified || busy); return () => onDirty(false); }, [modified, busy, onDirty]);
+  const unreadable = selected?.target.kind === "text" && isUnreadableText(selected.target.label);
+  const modified = selected?.target.kind === "text" && (unreadable ? value.trim() !== "" : value !== selected.target.label);
+  const dirty = !!modified || !!imageDraft || busy;
+  useEffect(() => { onDirty(dirty); return () => onDirty(false); }, [dirty, onDirty]);
 
   useEffect(() => {
     const w = takeWorker(), gen = ++generation;
@@ -96,6 +116,7 @@ export function ContentEditor({ ref, nextSelection, pdf, viewer, bus, snapshot, 
       const visible = viewer._getVisiblePages() as { views?: { id: number }[] };
       const pages = new Set(visible.views?.map(v => v.id));
       if (selectedRef.current) pages.add(selectedRef.current.page);
+      if (draftRef.current) pages.add(draftRef.current.page);
       const next: Surface[] = [];
       for (const page of pages) {
         const view = viewer.getPageView(page-1);
@@ -124,7 +145,16 @@ export function ContentEditor({ ref, nextSelection, pdf, viewer, bus, snapshot, 
         if (data.page === undefined) fail(new Error(data.error));
         else setError(data.error);
       } else if ("bytes" in data) { waiter.current?.resolve(data.bytes); waiter.current = null; }
-      else setTargets(old => new Map(old).set(data.page, data.targets));
+      else {
+        const show = (items: EditTarget[]) => {
+          if (worker.current === w) setTargets(old => new Map(old).set(data.page, items));
+        };
+        if (data.targets.some(needsKoreanLabel)) {
+          void pdf.getPage(data.page).then(page => page.getTextContent())
+            .then(content => show(koreanLabels(data.targets, content.items)))
+            .catch(() => show(data.targets));
+        } else show(data.targets);
+      }
     };
     w.onerror = () => { broken = true; fail(new Error("The PDF editor stopped. Exit and re-enter Edit mode to try again.")); };
     void pdf.getData().then(source => {
@@ -146,10 +176,10 @@ export function ContentEditor({ ref, nextSelection, pdf, viewer, bus, snapshot, 
     if (selected?.target.kind === "text") { input.current?.focus({ preventScroll: true }); input.current?.select(); }
   }, [selected]);
 
-  const commit = (change: Change): Promise<boolean> => {
+  const commit = (change: Change, page = selected?.page): Promise<boolean> => {
     if (pending.current) return pending.current;
     const w = worker.current;
-    if (!w || !selected) return Promise.resolve(false);
+    if (!w || !page) return Promise.resolve(false);
     setBusy(true); setError("");
     const transaction = (async () => {
       try {
@@ -157,11 +187,11 @@ export function ContentEditor({ ref, nextSelection, pdf, viewer, bus, snapshot, 
         if (worker.current !== w) return false;
         const result = await new Promise<Uint8Array>((resolve,reject) => {
           waiter.current = { resolve, reject };
-          w.postMessage({ page: selected.page, change, snapshot: data } satisfies EditorRequest, [data.buffer as ArrayBuffer]);
+          w.postMessage({ page, change, snapshot: data } satisfies EditorRequest, [data.buffer as ArrayBuffer]);
         });
         const detail: PdfChange = change.kind === "text"
-          ? { kind: "text", page: selected.page, before: selected.target.label, after: change.text }
-          : { kind: "image", page: selected.page, fileName: change.file.name };
+          ? { kind: "text", page, before: unreadable ? UNREADABLE_LABEL : selected!.target.label, after: change.text }
+          : { kind: "image", page, fileName: change.file.name, inserted: change.kind === "insertImage" };
         return worker.current === w && await apply(result, detail);
       } catch (e) {
         if (worker.current === w) { setError(e instanceof Error ? e.message : "Couldn't apply the edit."); input.current?.focus({ preventScroll: true }); }
@@ -172,18 +202,27 @@ export function ContentEditor({ ref, nextSelection, pdf, viewer, bus, snapshot, 
   };
   const finish = () => {
     if (pending.current) return pending.current;
+    if (imageDraft) return commit({ kind: "insertImage", file: imageDraft.file, box: imageDraft.box, rotation: imageDraft.rotation }, imageDraft.page);
     if (selected && modified) return commit({ kind: "text", index: selected.target.index, text: value });
     setSelected(null); return Promise.resolve(true);
   };
   useImperativeHandle(ref, () => ({ finish, deselect: () => {
-    if (!selected || pending.current) return false;
+    if (pending.current) return false;
+    if (imageDraft) { setImageDraft(null); setError(""); return true; }
+    if (!selected) return false;
     selectedRef.current = null; setSelected(null); setError(""); return true;
   } }));
 
   const pick = (s: Surface, target: EditTarget) => {
-    if (pending.current) return;
-    setError(""); setValue(target.label); setSelected({ page: s.page, target, paper: target.style ? paperColor(s,target) : "" });
-    if (!target.style) return;
+    if (pending.current || imageDraft) return;
+    if (target.kind === "text" && unsupportedDirection(target.label)) {
+      selectedRef.current = null; setSelected(null); setError(RIGHT_TO_LEFT_MESSAGE);
+      return;
+    }
+    const startsEmpty = isUnreadableText(target.label);
+    setError(""); setValue(startsEmpty ? "" : target.label); setSelected({ page: s.page, target, paper: target.style ? paperColor(s,target) : "" });
+    // A subset's glyph codes can differ from Unicode even for punctuation in a Hangul line.
+    if (!target.style || target.fitted || startsEmpty || isArabicText(target.label) || hasHangul(target.label)) return;
     // Use the same embedded or system font as the page renderer while the caret is visible.
     const origin = target.style.origin;
     void pdf.getPage(s.page).then(async page => {
@@ -214,28 +253,39 @@ export function ContentEditor({ ref, nextSelection, pdf, viewer, bus, snapshot, 
   useEffect(() => {
     if (!selected) return;
     const outside = (e: PointerEvent) => {
-      if (!pending.current && e.target instanceof Element && !e.target.closest(".folio-inline-text, .folio-image-actions, .folio-content-target")) void finish();
+      if (!pending.current && e.target instanceof Element && !e.target.closest(".folio-inline-text, .folio-image-actions, .folio-content-target, [data-insert-image]")) void finish();
     };
     document.addEventListener("pointerdown", outside);
     return () => document.removeEventListener("pointerdown", outside);
   }, [selected, value]);
+  useEffect(() => {
+    if (selected || error !== RIGHT_TO_LEFT_MESSAGE) return;
+    const clear = () => setError("");
+    document.addEventListener("pointerdown", clear);
+    return () => document.removeEventListener("pointerdown", clear);
+  }, [selected, error]);
 
   return <>
     {surfaces.map(s => createPortal(<>
       {(targets.get(s.page) ?? []).map(t => <button key={t.index} type="button" className="folio-content-target"
-        data-kind={t.kind} aria-label={t.label} aria-pressed={selected?.page === s.page && selected.target === t}
-        disabled={busy} style={rectangle(t,s.viewport)} onClick={() => pick(s,t)}
+        data-kind={t.kind} data-locked={t.kind === "text" && unsupportedDirection(t.label) ? "" : undefined}
+        aria-label={isUnreadableText(t.label) ? UNREADABLE_LABEL : t.label} aria-pressed={selected?.page === s.page && selected.target === t}
+        disabled={busy || !!imageDraft} style={rectangle(t,s.viewport)} onClick={() => pick(s,t)}
         onPointerDown={e => {
           if (!modified || e.button !== 0) return;
           e.preventDefault();
           nextSelection.current = { from: pdf, page: s.page, target: t };
           void finish().then(ok => { if (!ok) nextSelection.current = null; });
         }} />)}
+      {imageDraft?.page === s.page && <ImagePlacement draft={imageDraft} viewport={s.viewport} onChange={setImageDraft} disabled={busy} />}
       {selected?.page === s.page && (selected.target.kind === "text" ? <>
-        <div className="folio-old-text" style={{ ...rectangle(selected.target,s.viewport), background: selected.paper }} />
-        <input ref={input} className="folio-inline-text" aria-label="Edit text on page" maxLength={32767}
-          style={{ ...inputStyle(selected.target,s.viewport,selected.paper),
-            ...(face?.target === selected.target ? { fontFamily: face.family } : {}) }} value={value} readOnly={busy}
+        {!unreadable && <div className="folio-old-text" style={{ ...rectangle(selected.target,s.viewport), background: selected.paper }} />}
+        <input ref={input} className="folio-inline-text" dir="auto" aria-label="Edit text on page" maxLength={32767}
+          lang={hasHangul(value) ? "ko" : undefined}
+          placeholder={unreadable ? "New text" : undefined}
+          style={{ ...inputStyle(selected.target,s.viewport,selected.paper, unreadable),
+            ...(unreadable || selected.target.fitted || isArabicText(selected.target.label) || isArabicText(value)
+              ? { fontFamily: "FolioArabic, sans-serif" } : face?.target === selected.target ? { fontFamily: face.family } : {}) }} value={value} readOnly={busy}
           onChange={e => { setValue(e.target.value); setError(""); }}
           onKeyDown={e => {
             if (e.nativeEvent.isComposing) return;
@@ -251,7 +301,11 @@ export function ContentEditor({ ref, nextSelection, pdf, viewer, bus, snapshot, 
         }} />
       </div>)}
     </>,s.host,s.page))}
-    <div className="folio-edit-status" role={error ? "alert" : "status"}>{error || (busy ? "Applying edit…" :
-      surfaces.length > 0 && surfaces.every(s => targets.get(s.page)?.length === 0) ? "No editable text or images on this page." : "")}</div>
+    {imageDraft && <div className="folio-place-actions" role="toolbar" aria-label="Image placement">
+      <button type="button" className="btn" disabled={busy} onClick={() => { setImageDraft(null); setError(""); }}>Cancel</button>
+      <button type="button" className="btn primary" disabled={busy} onClick={() => void finish()}>Place image</button>
+    </div>}
+    <div className="folio-edit-status" role={error ? "alert" : "status"}>{error || (busy ? "Applying edit…" : unreadable ? UNREADABLE_MESSAGE :
+      !imageDraft && surfaces.length > 0 && surfaces.every(s => targets.get(s.page)?.length === 0) ? "No editable text or images on this page." : "")}</div>
   </>;
 }

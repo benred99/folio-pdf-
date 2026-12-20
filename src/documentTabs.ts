@@ -1,5 +1,6 @@
 import { activeDocument, setActiveDocument } from "./session";
 import { getRecent } from "./recent";
+import { readSetting } from "./preferences";
 
 export type OpenSource =
   | { kind: "bytes"; name: string; data: Uint8Array; note?: string; password?: string }
@@ -35,9 +36,21 @@ export class DocumentTabs {
   private sequence = 0;
   private listeners = new Set<() => void>();
   private revision = 0;
+  private linkHintSeen = false;
   active = 0;
   keyboardFocus?: number;
   constructor(private root: HTMLElement) {}
+
+  /** Reader frames share the hint, even if this window cannot use persistent storage. */
+  takeLinkHint() {
+    if (this.linkHintSeen) return false;
+    this.linkHintSeen = true;
+    try {
+      if (localStorage.getItem("folio:link-return-hint")) return false;
+      localStorage.setItem("folio:link-return-hint", "1");
+    } catch { /* Once per window when storage is unavailable. */ }
+    return true;
+  }
 
   get all(): readonly Tab[] { return this.entries; }
   snapshot = () => this.revision;
@@ -46,6 +59,7 @@ export class DocumentTabs {
     this.revision++;
     const selected = this.entry(this.active);
     document.title = selected?.name ? selected.name + " — Folio" : "Folio";
+    window.folioDesktop?.setCanPrint?.(!!selected?.contentId);
     for (const fn of this.listeners) fn();
   }
   private entry(key: number) { return this.entries.find(tab => tab.key === key); }
@@ -166,7 +180,7 @@ export class DocumentTabs {
     this.select(this.entries[(index + direction + this.entries.length) % this.entries.length].key, true);
   }
   async start() {
-    const last = activeDocument();
+    const last = readSetting("folio:reopen-last") === "0" ? null : activeDocument();
     this.library();
     const initial = this.revision;
     const desktop = window.folioDesktop;
